@@ -325,6 +325,40 @@ def test_text_pipeline_uses_ttadapter_directly(backend, monkeypatch):
     assert consumed == [text]
 
 
+def test_ir_trace_isolates_compilations_of_the_same_kernel(backend, monkeypatch, tmp_path):
+    root = tmp_path / "traces"
+    options = backend.parse_options({})
+    module = MagicMock()
+    module.get_entry_func_name.return_value = "add_kernel"
+    pm = MagicMock()
+
+    def stage(src, metadata, opt, *, trace):
+        if trace is not None:
+            trace.attach(pm, src, "pipeline")
+        return src
+
+    monkeypatch.setattr(compiler, "make_ttir", stage)
+    monkeypatch.setattr(compiler, "ttir_to_linalg", stage)
+    monkeypatch.delenv("TRITON_ASCEND_IR_TRACE_DIR", raising=False)
+    disabled = {}
+    backend.add_stages(disabled, options, language=None)
+    disabled["ttir"](module, {})
+    pm.enable_ir_trace.assert_not_called()
+
+    monkeypatch.setenv("TRITON_ASCEND_IR_TRACE_DIR", str(root))
+    first, second = {}, {}
+    backend.add_stages(first, options, language=None)
+    backend.add_stages(second, options, language=None)
+    assert not root.exists()
+    for stages in (first, second):
+        stages["ttir"](module, {})
+    first["ttadapter"](module, {})
+    a, b, c = [Path(call.args[0]) for call in pm.enable_ir_trace.call_args_list]
+    assert a.name == b.name == "01-pipeline" and c.name == "02-pipeline"
+    assert a.parent == c.parent and a.parent != b.parent
+    assert all(path.is_dir() and path.parent.parent == root for path in (a, b, c))
+
+
 @pytest.mark.parametrize("extension", ["mlirbc", "bcmlir"])
 def test_reject_retired_bridge_override(backend, extension):
     with pytest.raises(ValueError, match="stages have been removed"):

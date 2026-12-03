@@ -279,6 +279,7 @@ if(TRITON_BUILD_PYTHON_MODULE)
   add_compile_definitions(TRITON_BACKENDS_TUPLE=${TRITON_BACKENDS_TUPLE})
   add_library(triton SHARED ${PYTHON_SRC_PATH}/main.cc
                   ${PYTHON_SRC_PATH}/ir.cc
+                  ${PYTHON_SRC_PATH}/ir_trace.cc
                   ${PYTHON_SRC_PATH}/../triton/extension/buffer/src/buffer_ir.cc
                   ${PYTHON_SRC_PATH}/gluon_ir.cc
                   ${PYTHON_SRC_PATH}/linear_layout.cc
@@ -286,6 +287,16 @@ if(TRITON_BUILD_PYTHON_MODULE)
                   ${PYTHON_SRC_PATH}/interpreter.cc
                   ${PYTHON_SRC_PATH}/llvm.cc
                   ${PYTHON_SRC_PATH}/specialize.cc)
+
+  # The MLIR instrumentation vtable must match LLVM's RTTI configuration.
+  # Keep the Python bindings themselves RTTI-enabled for pybind11.
+  if(NOT LLVM_ENABLE_RTTI)
+    if(MSVC)
+      set_source_files_properties(${PYTHON_SRC_PATH}/ir_trace.cc PROPERTIES COMPILE_OPTIONS "/GR-")
+    else()
+      set_source_files_properties(${PYTHON_SRC_PATH}/ir_trace.cc PROPERTIES COMPILE_OPTIONS "-fno-rtti")
+    endif()
+  endif()
 
   # Link triton with its dependencies
   target_link_libraries(triton PRIVATE ${TRITON_LIBRARIES})

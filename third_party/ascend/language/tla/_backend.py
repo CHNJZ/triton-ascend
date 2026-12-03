@@ -69,14 +69,14 @@ class _TLABackend(ascend.AscendBackend):
         object.__setattr__(options, _EXTRA_OPTIONS, normalize_extra_options(opts.get(_EXTRA_OPTIONS, ())))
         return options
 
-    def add_stages(self, stages, options, language):
-        super().add_stages(stages, options, language)
+    def _add_stages(self, stages, options, language, trace):
+        super()._add_stages(stages, options, language, trace)
 
         def ttadapter(module, metadata):
             from .compiler import lower_for_backend
 
             metadata["has_auto_blockify_blacklist_op"] = False
-            metadata["tla_compiler_args"] = lower_for_backend(module, options)
+            metadata["tla_compiler_args"] = lower_for_backend(module, options, trace=trace)
             ascend._export_profile_metadata(module, metadata)
             ascend._export_program_grid_metadata(module, metadata)
             text = ascend._serialize_module(module, options)

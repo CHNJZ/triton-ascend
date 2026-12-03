@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Triton IR trace</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f8; --surface: #fff; --text: #20262d; --muted: #55616c;
+    --edge: #d3dadd; --tint: #edf5f3; --accent: #1a6862; --hunk: #365f88;
+    --add-bg: #e3f3e8; --add-text: #195a34; --del-bg: #fdebe8; --del-text: #8c372f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141a1f; --surface: #1b2228; --text: #e5eaec; --muted: #a7b4bd;
+      --edge: #35414a; --tint: #203833; --accent: #89d8bf; --hunk: #99c9ff;
+      --add-bg: #203c2e; --add-text: #b4e9c2; --del-bg: #472d2b; --del-text: #f5c1ba;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+  main { padding: 24px clamp(14px, 3vw, 48px); max-width: 1800px; margin: auto; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(26px, 3vw, 36px); letter-spacing: -.04em; }
+  h2 { font-size: 21px; overflow-wrap: anywhere; }
+  #totals, #detail-meta, label { color: var(--muted); font-size: 14px; }
+  .toolbar, .modes { display: flex; gap: 12px; align-items: end; flex-wrap: wrap; }
+  .toolbar { margin: 18px 0; }
+  label { display: grid; gap: 3px; }
+  select, button { font: inherit; color: var(--text); }
+  select, .modes button {
+    border: 1px solid var(--edge); border-radius: 5px; background: var(--surface); padding: 5px 9px;
+  }
+  select { max-width: min(70vw, 30rem); }
+  button { cursor: pointer; }
+  button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .workspace { display: grid; grid-template-columns: minmax(230px, 24%) minmax(0, 1fr); align-items: start; }
+  nav, article { background: var(--surface); border: 1px solid var(--edge); }
+  nav { max-height: 75vh; overflow-y: auto; border-right: 0; }
+  #passes { list-style: none; padding: 0; margin: 0; }
+  .pass {
+    display: grid; grid-template-columns: 3ch minmax(0, 1fr); gap: 12px; width: 100%; text-align: left;
+    padding: 9px 12px; border: 0; border-bottom: 1px solid var(--edge); background: transparent;
+  }
+  .pass:hover, .pass[aria-current="true"], .modes button[aria-pressed="true"] { background: var(--tint); }
+  .pass[aria-current="true"] { box-shadow: inset 3px 0 var(--accent); }
+  .ordinal, .state { font-size: 12px; color: var(--muted); }
+  .ordinal { font-variant-numeric: tabular-nums; padding-top: 2px; text-align: right; }
+  .pass-name { font-weight: 600; overflow-wrap: anywhere; }
+  .state { display: block; }
+  .changed { color: var(--accent); }
+  .failed { color: var(--del-text); }
+  article { min-width: 0; }
+  .detail-head { padding: 15px 18px; border-bottom: 1px solid var(--edge); }
+  #detail-meta { margin: 4px 0 12px; overflow-wrap: anywhere; }
+  .modes { gap: 6px; }
+  .modes button:disabled { opacity: .5; cursor: default; }
+  pre {
+    margin: 0; padding: 10px 0; overflow: auto; max-height: 67vh; min-height: 120px;
+    font: 13px/1.55 ui-monospace, Consolas, monospace; tab-size: 4;
+  }
+  #ir { display: grid; min-width: max-content; }
+  #ir > span { padding: 0 16px; white-space: pre; }
+  .insert { background: var(--add-bg); color: var(--add-text); }
+  .delete { background: var(--del-bg); color: var(--del-text); }
+  .hunk { color: var(--hunk); }
+  .empty { padding: 14px; color: var(--muted); }
+  @media (max-width: 760px) {
+    .workspace { grid-template-columns: minmax(0, 1fr); }
+    nav { max-height: 26vh; border-right: 1px solid var(--edge); border-bottom: 0; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Triton IR trace</h1><p id="totals"></p></header>
+  <div class="toolbar">
+    <label>Stage<select id="stage"></select></label>
+    <label>Show<select id="filter">
+      <option value="all">All snapshots</option>
+      <option value="changed">Changes and failures</option>
+      <option value="failed">Failures only</option>
+    </select></label>
+  </div>
+  <div class="workspace">
+    <nav aria-label="Pass snapshots"><ol id="passes"></ol></nav>
+    <article id="detail">
+      <div class="detail-head"><h2 id="name"></h2><p id="detail-meta"></p>
+        <div class="modes" aria-label="IR view" role="group">
+          <button type="button" data-view="diff">Diff</button>
+          <button type="button" data-view="previous">Previous snapshot</button>
+          <button type="button" data-view="current">Selected snapshot</button>
+        </div>
+      </div>
+      <pre aria-label="Intermediate representation"><code id="ir"></code></pre>
+    </article>
+  </div>
+</main>
+<script type="application/json" id="trace-data">__TRITON_IR_TRACE_DATA__</script>
+<script>
+  'use strict';
+  const trace = JSON.parse(document.getElementById('trace-data').textContent);
+  const el = id => document.getElementById(id);
+  const stage = el('stage');
+  const filter = el('filter');
+  const list = el('passes');
+  const modes = document.querySelectorAll('[data-view]');
+  let selected = 0;
+  let mode = 'diff';
+  const records = () => trace.stages[Number(stage.value)].snapshots;
+
+  function state(record) {
+    if (record.status === 'input') return 'input';
+    if (record.status === 'failed') return 'failed';
+    return record.diff ? 'changed' : 'unchanged';
+  }
+
+  function element(tag, text, cls) {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    if (cls) node.className = cls;
+    return node;
+  }
+
+  function renderDetail() {
+    const current = records()[selected];
+    const previous = records()[selected - 1];
+    el('name').textContent = current.pass || 'Stage input';
+    const comparison = mode === 'diff' && previous ? previous.file + ' → ' + current.file :
+      mode === 'previous' && previous ? previous.file : current.file;
+    el('detail-meta').textContent = [current.scope, state(current), comparison].filter(Boolean).join(' · ');
+    const shown = previous ? mode : 'current';
+    for (const button of modes) {
+      button.disabled = !previous && button.dataset.view !== 'current';
+      button.setAttribute('aria-pressed', String(button.dataset.view === shown));
+    }
+    for (const button of list.querySelectorAll('button')) {
+      button.setAttribute('aria-current', String(Number(button.value) === selected));
+    }
+    const code = el('ir');
+    if (shown !== 'diff') {
+      const index = shown === 'previous' ? previous.text : current.text;
+      code.replaceChildren(element('span', trace.texts[index]));
+    } else if (!current.diff) {
+      code.replaceChildren(element('span', 'Identical to the previous snapshot.', 'empty'));
+    } else {
+      const lines = document.createDocumentFragment();
+      for (const line of current.diff.split('\n')) {
+        let cls = '';
+        if (line.startsWith('@@')) cls = 'hunk';
+        else if (line.startsWith('+')) cls = 'insert';
+        else if (line.startsWith('-')) cls = 'delete';
+        lines.appendChild(element('span', line, cls));
+      }
+      code.replaceChildren(lines);
+    }
+  }
+
+  function renderList() {
+    list.replaceChildren();
+    const snapshots = records();
+    const passCount = snapshots.length - 1;
+    const changed = snapshots.filter(item => item.diff).length;
+    const failed = snapshots.filter(item => item.status === 'failed').length;
+    el('totals').textContent = passCount + ' pass snapshots · ' + changed + ' changed · ' + failed + ' failed';
+    const visible = [];
+    snapshots.forEach((record, index) => {
+      const status = state(record);
+      if (filter.value === 'failed' && status !== 'failed') return;
+      if (filter.value === 'changed' && !record.diff && status !== 'failed') return;
+      visible.push(index);
+      const item = document.createElement('li');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.value = String(index);
+      button.className = 'pass';
+      const label = document.createElement('span');
+      label.append(element('span', record.pass || 'Stage input', 'pass-name'),
+                   element('span', status, 'state ' + status));
+      button.append(element('span', String(index), 'ordinal'), label);
+      button.addEventListener('click', () => { selected = index; renderDetail(); });
+      item.appendChild(button);
+      list.appendChild(item);
+    });
+    el('detail').hidden = !visible.length;
+    if (!visible.length) {
+      list.appendChild(element('li', 'No matching snapshots.', 'empty'));
+      return;
+    }
+    if (!visible.includes(selected)) {
+      selected = visible.find(index => snapshots[index].diff || snapshots[index].status === 'failed') ?? visible[0];
+    }
+    renderDetail();
+  }
+
+  trace.stages.forEach((item, index) => stage.add(new Option(item.name, index)));
+  stage.addEventListener('change', () => { selected = -1; renderList(); });
+  filter.addEventListener('change', renderList);
+  for (const button of modes) {
+    button.addEventListener('click', () => { mode = button.dataset.view; renderDetail(); });
+  }
+  selected = -1;
+  renderList();
+</script>
+</body>
+</html>

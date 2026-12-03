@@ -123,7 +123,7 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
     from triton._C.libtriton import ascend, ir
     from .block_batching_report import _has_dot
     from .block_batching_worker import (BatchDecline, _variant_key, _candidate_cache, _cached_decline, _pack_ttir)
-    from .compiler import make_ttir
+    from .compiler import _IRTrace, make_ttir
 
     context = ir.context()
     ir.load_dialects(context)
@@ -148,7 +148,7 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
                                         backend.get_module_map(), context)
                 cv = _has_dot(module)
                 metadata = dict(vars(opts), hash=variant)
-                result = make_ttir(module, metadata, opts)
+                result = make_ttir(module, metadata, opts, trace=_IRTrace.from_env())
                 if isinstance(result, BatchDecline):
                     refusal = result.payload()
             if refusal is not None:

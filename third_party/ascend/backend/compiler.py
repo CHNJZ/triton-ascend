@@ -384,7 +384,32 @@ def _serialize_module(mod, opt):
     return mod.str_nodebug()
 
 
-def make_tla_ttir(mod, metadata, opt):
+class _IRTrace:
+    """A separate trace directory for each compilation and each pass manager run."""
+
+    def __init__(self, root):
+        self.root = Path(root).expanduser().resolve()
+        self.directory = None
+        self.stage_count = 0
+
+    @classmethod
+    def from_env(cls):
+        root = os.getenv("TRITON_ASCEND_IR_TRACE_DIR")
+        return cls(root) if root else None
+
+    def attach(self, pm, module, stage):
+        if self.directory is None:
+            self.root.mkdir(parents=True, exist_ok=True)
+            kernel = re.sub(r"[^a-zA-Z0-9_.-]", "_", module.get_entry_func_name())[:80] or "kernel"
+            self.directory = Path(tempfile.mkdtemp(prefix=f"{kernel}-", dir=self.root))
+            print(f"[Triton-Ascend] IR trace: {self.directory}", flush=True)
+        self.stage_count += 1
+        directory = self.directory / f"{self.stage_count:02d}-{stage}"
+        directory.mkdir()
+        pm.enable_ir_trace(str(directory))
+
+
+def make_tla_ttir(mod, metadata, opt, *, trace=None):
     from triton.language.extra.tla.compiler import add_ttir_pipeline
 
     if "hash" not in metadata:
@@ -392,13 +417,15 @@ def make_tla_ttir(mod, metadata, opt):
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
     add_ttir_pipeline(pm)
+    if trace is not None:
+        trace.attach(pm, mod, "ttir-make_tla_ttir")
     pm.run(mod, 'make_tla_ttir')
     if opt.debug:
         get_dump_manager(metadata["hash"]).put(str(mod), "kernel.ttir.mlir", binary=False)
     return mod
 
 
-def make_ttir(mod, metadata, opt):
+def make_ttir(mod, metadata, opt, *, trace=None):
     if "hash" not in metadata:
         metadata["hash"] = hashlib.sha256(f"{mod}-{metadata}".encode()).hexdigest()
     # the same optimize pass for triton-ir as all other backends
@@ -419,6 +446,8 @@ def make_ttir(mod, metadata, opt):
         # controller retains an independently compiled original baseline.
         if opt.debug:
             get_dump_manager(metadata['hash']).put(str(mod), 'block_batching.raw.ttir', binary=False)
+        if trace is not None:
+            trace.attach(pm, mod, "ttir-block_batching_normalize")
         pm.run(mod, 'block_batching_normalize')
         if opt.debug:
             get_dump_manager(metadata['hash']).put(str(mod), 'block_batching.normalized.ttir', binary=False)
@@ -503,6 +532,8 @@ def make_ttir(mod, metadata, opt):
         ascend.passes.ttir.add_graph_optimize(pm, **graph_kwargs)
     if AscendBackend.instrumentation:
         AscendBackend.instrumentation.patch("ttir", pm, mod.context)
+    if trace is not None:
+        trace.attach(pm, mod, "ttir-make_ttir")
     pm.run(mod, 'make_ttir')
     if opt.debug:
         dump_manager = get_dump_manager(metadata["hash"])
@@ -530,11 +561,11 @@ def _has_proton_records(mod):
     return found
 
 
-def tla_to_ttadapter(mod, metadata, opt):
+def tla_to_ttadapter(mod, metadata, opt, *, trace=None):
     from triton.language.extra.tla.compiler import lower_ttir
 
     metadata["has_auto_blockify_blacklist_op"] = False
-    lower_ttir(mod, mod.context)
+    lower_ttir(mod, mod.context, trace=trace)
     _export_profile_metadata(mod, metadata)
     _export_program_grid_metadata(mod, metadata)
     text = _serialize_module(mod, opt)
@@ -543,7 +574,7 @@ def tla_to_ttadapter(mod, metadata, opt):
     return text
 
 
-def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
+def ttir_to_linalg(mod, metadata, opt, *, named_ops=True, trace=None):
     # use triton_adapter to lower Triton-MLIR to linalg
     # Get Triton-MLIR as string
     ttir_code = _serialize_module(mod, opt)
@@ -657,6 +688,8 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
             ]
             print(f"[DEBUG] cmd list: {shlex.join(cmd)}")
 
+        if trace is not None:
+            trace.attach(pm, mod, "ttadapter-ttir_to_linalg")
         pm.run(mod, 'ttir_to_linalg')
         if "block_batching" in metadata and metadata["block_batching"].get("cv_mode") == "disabled":
             metadata["block_batching"]["lane_scans_lowered"] = ascend.passes.ttir.lower_block_batching_scans(
@@ -2129,14 +2162,17 @@ class AscendBackend(BaseBackend):
         return dict(values, block_compile_context=context)
 
     def add_stages(self, stages, options, language):
+        self._add_stages(stages, options, language, _IRTrace.from_env())
+
+    def _add_stages(self, stages, options, language, trace):
         if self.target.backend == "npu":
             if options.enable_tla_mode:
-                stages["ttir"] = lambda src, metadata: make_tla_ttir(src, metadata, options)
-                stages["ttadapter"] = lambda src, metadata: tla_to_ttadapter(src, metadata, options)
+                stages["ttir"] = lambda src, metadata: make_tla_ttir(src, metadata, options, trace=trace)
+                stages["ttadapter"] = lambda src, metadata: tla_to_ttadapter(src, metadata, options, trace=trace)
             else:
-                stages["ttir"] = lambda src, metadata: make_ttir(src, metadata, options)
+                stages["ttir"] = lambda src, metadata: make_ttir(src, metadata, options, trace=trace)
                 if not options.is_pure_simt:
-                    stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(src, metadata, options)
+                    stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(src, metadata, options, trace=trace)
             if options.is_pure_simt and not options.enable_tla_mode:
                 stages["npubin"] = lambda src, metadata: ttir_to_npubin(src, metadata, options)
             else:

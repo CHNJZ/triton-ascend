@@ -255,6 +255,24 @@ TTAdapter IR 是 Triton-Ascend 编译流程中将 TTIR 转换为适配昇腾 NPU
 
 TTAdapter IR 已完成从 Triton 抽象到适配昇腾 NPU 的格式。
 
+### 3.5 逐 pass 查看 IR Trace
+
+要定位哪一次变换改写了某条指令，可以在运行 kernel 前指定快照目录。在新进程中强制编译一次，终端会打印该次编译的目录。
+
+```bash
+TRITON_ASCEND_IR_TRACE_DIR="$PWD/traces" TRITON_ALWAYS_COMPILE=1 python my_kernel.py
+# 例如终端输出 [Triton-Ascend] IR trace: /work/traces/add_kernel-3j4m8x0r
+python -m triton.tools.ir_trace /work/traces/add_kernel-3j4m8x0r -o add-trace.html
+```
+
+每次编译使用独立目录。每组 pass 有一个带顺序号的子目录，里面包含该组的输入、每次 pass 执行后完整模块的 `.mlir` 快照，以及按执行顺序记录 pass 名称、作用域、状态和文件名的 `snapshots.jsonl`。同名 pass 多次执行会得到多个文件，IR 未变化的执行也会保留。若 pass 报告失败，已写入的记录可以继续查看。
+
+在浏览器打开生成的 HTML，可以选择阶段和 pass，查看完整 IR 或与同阶段上一步的逐行差异。只看一个阶段时，也可以把该阶段的子目录直接传给工具。页面可离线打开。
+
+采集点位于 Ascend 后端的 TTIR 和 TTAdapter 阶段，包括 TLA 对应阶段。每一行对应已接入的 MLIR pass manager 的一次完成回调。通过其嵌套管线执行的 pass 可单独查看。某些 pass 在独立的 C++ pass manager 中运行内部清理步骤，这些步骤的综合效果体现在外层快照中。自动 block-batching 的候选 TTIR 在独立目录记录。失败时会使用 MLIR 通用语法保存现场，差异可能包含打印格式的变化。
+
+外部毕昇编译器的 pass 和设备执行耗时不在这份记录中。逐次保存完整模块会增加编译时间和磁盘占用。采集默认关闭。缓存命中时没有 pass 执行。
+
 ## 4 解释器模式
 
 解释器的核心价值在于**隔离硬件差异**。通过环境变量 `TRITON_INTERPRET=1` 强制Triton在CPU上执行kernel计算，其结果可作为判断NPU计算精度的基准。

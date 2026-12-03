@@ -255,6 +255,24 @@ TTIR is converted to TTAdapter IR to adapt to the Ascend NPU architecture in the
 
 TTAdapter IR has been abstracted from Triton to adapt to the Ascend NPU format.
 
+### 3.5 Inspecting the IR after each pass
+
+To find the pass that rewrote an instruction, set the trace directory and run the kernel in a fresh process. The compiler prints the directory for each compilation.
+
+```bash
+TRITON_ASCEND_IR_TRACE_DIR="$PWD/traces" TRITON_ALWAYS_COMPILE=1 python my_kernel.py
+# Example output: [Triton-Ascend] IR trace: /work/traces/add_kernel-3j4m8x0r
+python -m triton.tools.ir_trace /work/traces/add_kernel-3j4m8x0r -o add-trace.html
+```
+
+Each compilation gets a unique directory. Each numbered stage contains the pipeline input, one full-module `.mlir` file per pass execution, and a `snapshots.jsonl` manifest listing the pass, operation scope, status and filename in execution order. Repeated passes and passes that leave the IR unchanged each have their own file. Snapshots already written remain available if a pass reports failure.
+
+Open the HTML locally to select a stage and pass, inspect its full IR, or compare it with the preceding snapshot in the same stage. To render a single stage, pass its subdirectory to the same command. The report works offline.
+
+Capture points are the Ascend TTIR and TTAdapter stages, including their TLA counterparts. Each row represents a completion callback from an instrumented MLIR pass manager. Passes run through its nested pipelines appear individually. Some passes use independent C++ pass managers for internal cleanups. Their cumulative effect appears in the enclosing snapshot. Automatic block-batching candidate TTIR pipelines have separate directories. Failed snapshots use generic MLIR syntax, so their diffs may include formatting changes.
+
+External BiSheng compiler passes and device execution times are outside this trace. Recording full modules costs compilation time and disk space. Tracing is disabled by default. A cache hit runs no passes.
+
 ## 4 Interpreter Mode
 
 The core value of the interpreter is to **isolate hardware differences**. You can set the environment variable `TRITON_INTERPRET` to `1` to forcibly execute kernel computation on the CPU. The result of the kernel computation can be used as the benchmark for determining the NPU computation accuracy.

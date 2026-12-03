@@ -1,4 +1,5 @@
 #include "ir.h"
+#include "ir_trace.h"
 
 #include <optional>
 #include <pybind11/cast.h>
@@ -17,6 +18,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/Pass.h"
@@ -37,7 +39,11 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
 #include "triton/Tools/Sys/GetEnv.hpp"
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/SourceMgr.h"
 
 namespace {
@@ -192,6 +198,166 @@ OpPrintingFlags getOpPrintingFlags() {
   printingFlags.printNameLocAsPrefix(true);
   return printingFlags;
 }
+
+class IRTraceWriter {
+public:
+  void open(const std::string &stageDirectory) {
+    if (manifest)
+      throw std::runtime_error("IR trace already enabled for the next run");
+    llvm::SmallString<256> path(stageDirectory);
+    llvm::sys::path::append(path, "snapshots.jsonl");
+    if (auto ec = llvm::sys::fs::openFileForWrite(
+            path, manifestFD, llvm::sys::fs::CD_CreateNew))
+      throw std::runtime_error(path.str().str() + ": " + ec.message());
+    manifest = std::make_unique<llvm::raw_fd_ostream>(manifestFD,
+                                                      /*shouldClose=*/true);
+    directory = stageDirectory;
+    sequence = 0;
+    error.clear();
+  }
+
+  bool enabled() const { return manifest != nullptr; }
+  void close() {
+    if (!manifest)
+      return;
+    manifest->close();
+    checkManifestStream();
+    manifest.reset();
+    manifestFD = -1;
+  }
+  void writeInput(Operation *op) { writeSnapshot(op, nullptr, "input"); }
+
+  void writeAfterPass(Pass *pass, Operation *op, bool failed) {
+    writeSnapshot(op, pass, failed ? "failed" : "after");
+  }
+
+  // Let the pass manager unwind normally before raising an I/O error in Python.
+  void check() const {
+    if (!error.empty())
+      throw std::runtime_error(error);
+  }
+
+private:
+  void writeSnapshot(Operation *op, Pass *pass, StringRef status) {
+    if (!manifest || !error.empty())
+      return;
+    StringRef passName;
+    if (pass) {
+      passName = pass->getArgument();
+      if (passName.empty())
+        passName = pass->getName();
+    }
+    std::string filename = std::to_string(sequence++);
+    if (filename.size() < 6)
+      filename.insert(0, 6 - filename.size(), '0');
+    filename += '_';
+    filename += status.str();
+    if (!passName.empty()) {
+      filename += '_';
+      for (char c : passName.take_front(96))
+        filename += llvm::isAlnum(c) || c == '-' || c == '_' ? c : '_';
+    }
+    filename += ".mlir";
+    llvm::SmallString<256> path(directory);
+    llvm::sys::path::append(path, filename);
+    std::error_code ec;
+    llvm::raw_fd_ostream out(path, ec, llvm::sys::fs::CD_CreateNew);
+    if (ec) {
+      error = path.str().str() + ": " + ec.message();
+      return;
+    }
+
+    // Always serialize the enclosing module so neighboring snapshots remain
+    // comparable when the pipeline switches between function and module passes.
+    Operation *root = op;
+    while (root->getParentOp())
+      root = root->getParentOp();
+    auto flags = getOpPrintingFlags();
+    if (status == "failed")
+      flags.printGenericOpForm();
+    root->print(out, flags);
+    out << '\n';
+    out.close();
+    if (out.has_error()) {
+      error = path.str().str() + ": " + out.error().message();
+      out.clear_error();
+      llvm::sys::fs::remove(path);
+      return;
+    }
+
+    std::string scope = op->getName().getStringRef().str();
+    if (auto symbol =
+            op->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName()))
+      scope += " @" + symbol.getValue().str();
+    uint64_t previousSize = manifest->tell();
+    *manifest << llvm::json::Value(llvm::json::Object{{"file", filename},
+                                                     {"pass", passName},
+                                                     {"scope", scope},
+                                                     {"status", status}})
+              << '\n';
+    manifest->flush();
+    if (manifest->has_error()) {
+      checkManifestStream();
+      // A short write can leave half a JSON record. Keep the completed prefix
+      // readable even when the filesystem fills up during this pass.
+      if (auto ec = llvm::sys::fs::resize_file(manifestFD, previousSize))
+        error += " (restoring the manifest failed: " + ec.message() + ")";
+    }
+  }
+
+  void checkManifestStream() {
+    if (manifest->has_error()) {
+      if (error.empty())
+        error = directory + "/snapshots.jsonl: " + manifest->error().message();
+      manifest->clear_error();
+    }
+  }
+
+  std::string directory;
+  std::unique_ptr<llvm::raw_fd_ostream> manifest;
+  int manifestFD = -1;
+  unsigned sequence = 0;
+  std::string error;
+};
+
+class PythonPassManager : public PassManager {
+public:
+  using PassManager::PassManager;
+
+  void enableIRTrace(const std::string &directory) {
+    if (!trace) {
+      trace = std::make_unique<IRTraceWriter>();
+      addIRTraceInstrumentation(*this, [this](Pass *pass, Operation *op,
+                                              bool failed) {
+        trace->writeAfterPass(pass, op, failed);
+      });
+    }
+    trace->open(directory);
+  }
+
+  IRTraceWriter *getIRTrace() const {
+    return trace && trace->enabled() ? trace.get() : nullptr;
+  }
+
+  void configureCrashReproducer(const std::string &path) {
+    // MLIR permits registering a crash reproducer only once per pass manager.
+    if (reproducerPath) {
+      if (*reproducerPath != path)
+        throw std::runtime_error(
+            "Use a new pass manager for a different crash reproducer path");
+      return;
+    }
+    if (path.empty())
+      enableCrashReproducerGeneration(makeConsoleReproducer());
+    else
+      enableCrashReproducerGeneration(path, /*genLocalReproducer=*/true);
+    reproducerPath = path;
+  }
+
+private:
+  std::unique_ptr<IRTraceWriter> trace;
+  std::optional<std::string> reproducerPath;
+};
 
 py::list getTensorDescMetadata(ModuleOp &mod) {
   py::list result;
@@ -1846,8 +2012,12 @@ void init_triton_ir(py::module &&m) {
                                                   paddingOption);
            });
 
-  py::class_<PassManager>(m, "pass_manager", py::module_local())
+  py::class_<PassManager>(m, "_pass_manager_base", py::module_local());
+  py::class_<PythonPassManager, PassManager>(m, "pass_manager",
+                                             py::module_local())
       .def(py::init<MLIRContext *>())
+      .def("enable_ir_trace", &PythonPassManager::enableIRTrace,
+           py::arg("directory"))
       .def("enable_debug",
            [](PassManager &self) -> bool {
              auto *context = self.getContext();
@@ -1895,7 +2065,8 @@ void init_triton_ir(py::module &&m) {
            })
       .def(
           "run",
-          [](PassManager &self, ModuleOp &mod, std::string repro_pipeline_tag) {
+          [](PythonPassManager &self, ModuleOp &mod,
+             std::string repro_pipeline_tag) {
             // TODO: maybe dump module to file and print error for better
             // diagnostics
 
@@ -1920,11 +2091,8 @@ void init_triton_ir(py::module &&m) {
               // But if the pass manager crashes, attempt to generate a local
               // reproducer instead.
               context->disableMultithreading();
-              self.enableCrashReproducerGeneration(reproducerPath,
-                                                   /*genLocalReproducer=*/true);
-            } else {
-              self.enableCrashReproducerGeneration(makeConsoleReproducer());
             }
+            self.configureCrashReproducer(reproducerPath);
 
             if (triton::tools::getBoolEnv("TRITON_ENABLE_LLVM_DEBUG")) {
               ::llvm::DebugFlag = true;
@@ -1948,7 +2116,27 @@ void init_triton_ir(py::module &&m) {
 
             TritonSourceMgrDiagnosticHandler diagHandler =
                 setupTritonDiagnosticHandler(context);
-            if (failed(self.run(mod.getOperation())))
+            auto *trace = self.getIRTrace();
+            bool restoreThreads = trace && context->isMultithreadingEnabled();
+            // Printing a parent from a nested pass must not race sibling passes.
+            if (restoreThreads)
+              context->disableMultithreading();
+            auto finishTrace = llvm::make_scope_exit([&] {
+              if (trace)
+                trace->close();
+              if (restoreThreads)
+                context->enableMultithreading();
+            });
+            if (trace) {
+              trace->writeInput(mod.getOperation());
+              trace->check();
+            }
+            auto result = self.run(mod.getOperation());
+            if (trace) {
+              trace->close();
+              trace->check();
+            }
+            if (failed(result))
               throw std::runtime_error("PassManager::run failed");
           },
           py::call_guard<py::gil_scoped_release>());

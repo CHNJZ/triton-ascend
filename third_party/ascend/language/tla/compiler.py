@@ -44,7 +44,7 @@ def _stamp_tla_mode(module):
     module.set_attr("hacc.mode", builder.parse_attr('"tla"'))
 
 
-def lower_for_backend(module, options):
+def lower_for_backend(module, options, *, trace=None):
     from triton._C.libtriton.ascend import ir as ascend_ir
 
     features = ascend_ir.get_tla_kernel_features(module)
@@ -53,13 +53,13 @@ def lower_for_backend(module, options):
         raise ValueError("tla.pipeline requires a register-based Ascend target")
     extra = options.npuir_extra_options
     inferred = infer_sync_options(features, options.disable_auto_inject_block_sync, extra)
-    lower_ttir(module, module.context)
+    lower_ttir(module, module.context, trace=trace)
     if preload and preload_override(extra) is None:
         inferred += (f"--{_PRELOAD_OPTION}=true", )
     return inferred + extra
 
 
-def lower_ttir(module, context, output_dir=None):
+def lower_ttir(module, context, output_dir=None, *, trace=None):
     """Lower an inlined TLA TTIR module in place and return it."""
     from triton._C.libtriton import ir
     from triton._C.libtriton import passes
@@ -85,6 +85,8 @@ def lower_ttir(module, context, output_dir=None):
     pm.enable_debug()
     ascend_binding.passes.ttir.add_tla_to_linalg(pm)
     passes.common.add_canonicalizer(pm)
+    if trace is not None:
+        trace.attach(pm, module, "ttadapter-tla_to_linalg")
     pm.run(module, "module")
     if not module.verify():
         raise RuntimeError("tla_to_linalg produced invalid IR")
