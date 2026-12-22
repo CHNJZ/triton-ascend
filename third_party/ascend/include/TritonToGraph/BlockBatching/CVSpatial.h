@@ -5,10 +5,11 @@
 #include <string>
 
 namespace mlir::triton::cfg {
+struct CVSpatialPlan;
 // Called only inside the transactional batching sandbox, after the original
 // memory-domain proof. Failure may have changed the sandbox; never commit it.
 LogicalResult rewriteSpatialCV(ModuleOp module, triton::FuncOp function,
-                               int axis, int64_t factor, std::string &lowering,
+                               const CVSpatialPlan &plan, std::string &lowering,
                                std::string &reason);
 } // namespace mlir::triton::cfg
 #endif

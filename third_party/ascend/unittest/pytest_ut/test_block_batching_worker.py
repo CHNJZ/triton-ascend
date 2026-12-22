@@ -17,6 +17,18 @@ pytestmark = pytest.mark.backend('native')
 worker = importlib.import_module(PACKAGE + '.block_batching_worker')
 
 
+@pytest.mark.parametrize(
+    'reason',
+    ['CV_SPATIAL_SEMANTICS_NOT_PROVEN', 'CV_STATIC_LANE_SEMANTICS_NOT_PROVEN', 'CV_BATCH_SEMANTICS_NOT_PROVEN'])
+def test_cv_unproven_rewrite_is_a_candidate_decline(reason):
+    report = dict(compile_status='REJECTED', reason=reason)
+    for operation in ('analyze', 'probe'):
+        status, payload = worker._report_status(operation, report)
+        assert status == 'NotApplicable'
+        assert payload['reason'] == reason
+    assert worker.BatchDecline(reason, 'ttir').reason == reason
+
+
 def test_frozen_worker_source_keeps_function_optional(tmp_path):
     import triton
     from triton.compiler.compiler import ASTSource

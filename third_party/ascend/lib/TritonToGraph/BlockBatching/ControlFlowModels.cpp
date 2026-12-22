@@ -188,4 +188,61 @@ bool cvLoopNeedsZeroTripGuard(scf::ForOp loop) {
   }
   return false;
 }
+
+// SCF inserts an empty yield for regions without results. The body callback
+// will emit the mapped source terminator, even if it has no operands.
+static void eraseImplicitYield(IRRewriter &rw, Block &body) {
+  if (!body.empty())
+    rw.eraseOp(&body.back());
+}
+
+Operation *rewriteBatchIf(
+    IRRewriter &rw, scf::IfOp source, TypeRange types, Value condition,
+    llvm::function_ref<LogicalResult(Block &, Block &)> rewriteRegion) {
+  OpBuilder::InsertionGuard guard(rw);
+  auto branch = rw.create<scf::IfOp>(source.getLoc(), types, condition,
+                                     !source.getElseRegion().empty());
+  branch->setAttrs(source->getAttrs());
+  for (auto [from, to] :
+       llvm::zip(source->getRegions(), branch->getRegions())) {
+    if (from.empty())
+      continue;
+    eraseImplicitYield(rw, to.front());
+    if (failed(rewriteRegion(from.front(), to.front())))
+      return nullptr;
+  }
+  return branch.getOperation();
+}
+
+Operation *
+rewriteBatchFor(IRRewriter &rw, scf::ForOp source, Value lower, Value upper,
+                Value step, ValueRange init, bool guardZeroTrip,
+                llvm::function_ref<LogicalResult(scf::ForOp)> rewriteBody) {
+  OpBuilder::InsertionGuard guard(rw);
+  Location loc = source.getLoc();
+  scf::IfOp gate;
+  // A backend invariant-yield fold can discard the initial value on empty
+  // loops. Only wrap loops that need it: moving a CV accumulator through an
+  // extra if can force an L0C-to-UB transfer.
+  if (guardZeroTrip) {
+    Value nonempty =
+        rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lower, upper);
+    gate = rw.create<scf::IfOp>(loc, TypeRange(init), nonempty, true);
+    for (Region &region : gate->getRegions())
+      eraseImplicitYield(rw, region.front());
+    rw.setInsertionPointToEnd(&gate.getThenRegion().front());
+  }
+  auto loop = rw.create<scf::ForOp>(loc, lower, upper, step, init);
+  loop->setAttrs(source->getAttrs());
+  eraseImplicitYield(rw, *loop.getBody());
+  if (failed(rewriteBody(loop)))
+    return nullptr;
+  if (!gate)
+    return loop.getOperation();
+  rw.setInsertionPointToEnd(&gate.getThenRegion().front());
+  rw.create<scf::YieldOp>(loc, loop.getResults());
+  rw.setInsertionPointToEnd(&gate.getElseRegion().front());
+  rw.create<scf::YieldOp>(loc, init);
+  return gate.getOperation();
+}
 } // namespace mlir::triton::cfg

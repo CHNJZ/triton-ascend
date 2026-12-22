@@ -17,10 +17,23 @@ pytestmark = pytest.mark.backend('native')
 # Normalized computation domains
 
 
-def _shared_accumulator_ir(direction, initializer):
+def _cv_ir(name):
     path = Path(__file__).parents[1] / 'Conversion/General/BlockBatching/cv.mlir'
-    section = 'n' if direction == 'n' else 'm'
-    source = path.read_text().split(f'//--- cv-spatial-{section}.mlir\n')[1].split('//---')[0]
+    return path.read_text().split(f'//--- cv-{name}.mlir\n')[1].split('//---')[0]
+
+
+def _spatial_ir(direction):
+    return _cv_ir(f'spatial-{direction}')
+
+
+def _ops_by_name(module):
+    ops = {}
+    module.walk(lambda op: ops.setdefault(op.get_name(), []).append(op))
+    return ops
+
+
+def _shared_accumulator_ir(direction, initializer):
+    source = _spatial_ir('n' if direction == 'n' else 'm')
     source = source.replace('%limit: i32)', '%limit: i32, %init: !tt.ptr<f32>)')
     if direction == 'batch':
         source = source.replace('%bp = tt.addptr %yp, %boff', '%bp = tt.addptr %yp, %coff')
@@ -71,17 +84,267 @@ def test_shared_accumulator_keeps_unproven_paths_rejected(tmp_path, direction, i
     report = dict(ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, None))
     assert report['compile_status'] == 'REJECTED', report
     assert report['reason'] == reason, report
+    if direction == 'batch':
+        assert report['cv_mode'] == 'independent_batch_v1', report
     assert str(module) == before
 
 
-def test_default_batch_mma_keeps_control_flow_on_existing_lowering(tmp_path):
-    path = Path(__file__).parents[1] / 'Conversion/General/BlockBatching/cv.mlir'
-    source = path.read_text().split('//--- cv-batch-loop.mlir\n')[1]
+@pytest.mark.parametrize('direction,operands', [('m', '%a, %zero, %zero'), ('n', '%zero, %b, %zero')])
+def test_spatial_repeated_dot_operand_has_per_use_projection(tmp_path, direction, operands):
+    source = _spatial_ir(direction).replace('tt.dot %a, %b, %zero', f'tt.dot {operands}')
     module = parse(tmp_path, source)
-    report = dict(ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, None))
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, None)
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert report['cv_lowering'] == f'{direction}_concat_matmul'
+    assert module.verify()
+    dots = []
+    module.walk(lambda op: dots.append(op) if op.get_name() == 'tt.dot' else None)
+    dot, = dots
+    shared = dot.get_operand(1 if direction == 'm' else 0)
+    assert shared.id() != dot.get_operand(2).id()
+
+
+def test_spatial_does_not_coalesce_invariant_volatile_read(tmp_path):
+    source = _spatial_ir('m').replace(
+        '    %dot =', '''    %observer = tt.load %bp {isVolatile = true} : tensor<4x4x!tt.ptr<f32>>
+    %dot =''')
+    module = parse(tmp_path, source)
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, None)
+    assert report['compile_status'] == 'REJECTED', report
+    assert report['reason'] == 'CV_SPATIAL_LOAD_AXIS_NOT_PROVEN', report
+    assert str(module) == before
+
+
+def _spatial_grid_ir(axis):
+    # One CSE-shared range feeds M, N and K. Only one of M/N is concatenated per request.
+    source = _spatial_ir('m').split('    %a = tt.load')[0]
+    source = source.replace('%limit: i32)', '%limit: i32, %width: i32)')
+    source = source.replace(
+        '%nrow = tt.expand_dims %range', '''%q = tt.get_program_id y : i32
+    %nbase = arith.muli %q, %four : i32
+    %nbasev = tt.splat %nbase : i32 -> tensor<4xi32>
+    %cols = arith.addi %nbasev, %range : tensor<4xi32>
+    %nrow = tt.expand_dims %cols''')
+    return source + '''    %w = tt.splat %width : i32 -> tensor<4xi32>
+    %nv = arith.cmpi slt, %cols, %w : tensor<4xi32>
+    %ne = tt.expand_dims %nv {axis = 0 : i32} : tensor<4xi1> -> tensor<1x4xi1>
+    %nmask = tt.broadcast %ne : tensor<1x4xi1> -> tensor<4x4xi1>
+    %cmask = arith.andi %mask, %nmask : tensor<4x4xi1>
+    %a = tt.load %ap, %mask, %zero : tensor<4x4x!tt.ptr<f32>>
+    %b = tt.load %bp, %nmask, %zero : tensor<4x4x!tt.ptr<f32>>
+    %init = arith.constant dense<1.25> : tensor<4x4xf32>
+    %dot = tt.dot %a, %b, %init, inputPrecision = ieee : tensor<4x4xf32> * tensor<4x4xf32> -> tensor<4x4xf32>
+    %grid = tt.get_num_programs AXIS : i32
+    %count = arith.sitofp %grid : i32 to f32
+    %bias = tt.splat %count : f32 -> tensor<4x4xf32>
+    %out = arith.addf %dot, %bias : tensor<4x4xf32>
+    tt.store %cp, %out, %cmask : tensor<4x4x!tt.ptr<f32>>
+    tt.return
+  }
+}'''.replace('AXIS', 'xy'[axis])
+
+
+@pytest.mark.parametrize('axis,direction,a,b,c', [(0, 'm', '8x4', '4x4', '8x4'), (1, 'n', '4x4', '4x8', '4x8')])
+def test_spatial_grid_concatenates_one_axis(tmp_path, axis, direction, a, b, c):
+    from block_batching_test_utils import check_guard
+
+    module = parse(tmp_path, _spatial_grid_ir(axis))
+    before = str(module)
+    probe = ascend.passes.ttir.analyze_block_batching(module, 2, axis, True)
+    assert probe['compile_status'] == 'ANALYZED', probe
+    assert str(module) == before
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, axis, 'semantic_only', True, None)
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert report['selected_axis'] == axis
+    assert report['cv_mode'] == 'spatial_concat_v1'
+    assert report['cv_lowering'] == f'{direction}_concat_matmul'
+    assert module.verify()
+    assert f'tensor<{a}xf32> * tensor<{b}xf32> -> tensor<{c}xf32>' in str(module)
+
+    ops = _ops_by_name(module)
+    dot, = ops['tt.dot']
+    out, = ops['arith.addf']
+    store, = ops['tt.store']
+    mask, = ops['arith.andi']
+    loads = ops['tt.load']
+    assert len(loads) == 2 and all(load.get_num_operands() == 3 for load in loads)
+    for i, load in enumerate(loads):
+        assert dot.get_operand(i).id() == load.get_result(0).id()
+    assert dot.get_operand(2).id() != loads[axis].get_operand(2).id()
+    assert out.get_operand(0).id() == dot.get_result(0).id()
+    assert store.get_operand(1).id() == out.get_result(0).id()
+    assert store.get_num_operands() == 3 and store.get_operand(2).id() == mask.get_result(0).id()
+    assert mask.get_operand(axis).id() == loads[axis].get_operand(1).id()
+    assert 'tt.get_num_programs' not in ops
+    count, = ops['arith.sitofp']
+    entry = module.get_function(module.get_entry_func_name())
+    assert count.get_operand(0).id() == entry.args(entry.get_num_args() - 3 + axis).id()
+
+    # Both edge tiles are partial, but there are two complete programs on each grid axis.
+    guard = json.loads(report['guard_json'])
+    assert check_guard(guard, [0x10000, 0x20000, 0x30000, 7, 5], (2, 2, 1), 2) == (True, 'PROVEN_AT_RUNTIME')
+
+
+@pytest.mark.parametrize('axis,mask', [(0, '%nmask'), (1, '%mask')])
+def test_cv_mask_dependency_prevents_spatial_reuse(tmp_path, axis, mask):
+    # Only the predicate gains the other PID. Each lane must still see its own masked input.
+    source = _spatial_grid_ir(axis).replace(f'{mask}, %zero', '%cmask, %zero')
+    source = source.replace('tt.dot %a, %b, %init', 'tt.dot %a, %b, %zero')
+    module = parse(tmp_path, source)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, axis, 'semantic_only', True, None)
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert report['cv_mode'] == 'independent_batch_v1'
+    assert report['cv_lowering'] == 'static_masked_lanes_v1'
+    assert module.verify()
+    assert str(module).count(' = tt.dot ') == 2
+
+
+def test_cv_batch_same_load_has_two_dot_projections(tmp_path):
+    # A @ A.T couples both operands to the same PID, with distinct K-axis projections.
+    source = _spatial_ir('m').replace(
+        '%b = tt.load %bp : tensor<4x4x!tt.ptr<f32>>',
+        '%b = tt.trans %a {order = array<i32: 1, 0>} : tensor<4x4xf32> -> tensor<4x4xf32>')
+    source = source.replace('tt.store %cp, %dot, %mask', 'tt.store %cp, %dot')
+    module = parse(tmp_path, source)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, None)
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert report['cv_mode'] == 'independent_batch_v1'
+    assert report['cv_lowering'] == 'rank3_masked_batch_v1'
+    assert module.verify()
+    assert 'tensor<2x4x4xf32> * tensor<2x4x4xf32> -> tensor<2x4x4xf32>' in str(module)
+    a, b = json.loads(report['guard_json'])['cv_mask_contract']['inputs']
+    assert a['access'] == b['access']
+    assert (a['operand'], a['axes']) == (0, [0, 1])
+    assert (b['operand'], b['axes']) == (1, [1, 0])
+
+
+@pytest.mark.parametrize('axis,pid', [(0, '%p'), (1, '%q')])
+def test_spatial_grid_rejects_per_program_bias_without_mutation(tmp_path, axis, pid):
+    source = _spatial_grid_ir(axis).replace('arith.sitofp %grid', f'arith.sitofp {pid}')
+    module = parse(tmp_path, source)
+    before = str(module)
+    probe = ascend.passes.ttir.analyze_block_batching(module, 2, axis, True)
+    assert probe['compile_status'] == 'REJECTED', probe
+    assert probe['reason'] == 'CV_SPATIAL_PROGRAM_USE_NOT_PROVEN', probe
+    assert str(module) == before
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, axis, 'semantic_only', True, None)
+    assert report['compile_status'] == 'REJECTED', report
+    assert report['reason'] == probe['reason'], report
+    assert str(module) == before
+    assert module.verify()
+
+
+def test_spatial_rejects_two_independent_dots_without_mutation(tmp_path):
+    # The two products share an M coordinate and feed a common epilogue.
+    source = _spatial_ir('m').replace(
+        '    tt.store %cp, %dot', '''
+    %bt = tt.trans %b {order = array<i32: 1, 0>} : tensor<4x4xf32> -> tensor<4x4xf32>
+    %other = tt.dot %a, %bt, %zero : tensor<4x4xf32> * tensor<4x4xf32> -> tensor<4x4xf32>
+    %sum = arith.addf %dot, %other : tensor<4x4xf32>
+    tt.store %cp, %sum''')
+    module = parse(tmp_path, source)
+    before = str(module)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, None)
+    assert report['compile_status'] == 'REJECTED', report
+    assert report['reason'] == 'CV_SPATIAL_REQUIRES_SINGLE_DOT', report
+    assert str(module) == before
+
+
+def test_spatial_k_loop_preserves_accumulator_mask_and_pointer_steps(tmp_path):
+    # Advance A by four columns and B by four rows of stride 64 per K tile.
+    source = _spatial_ir('loop').split('    %dot = scf.for')[0] + '''
+    %da = arith.constant dense<4> : tensor<4x4xi32>
+    %db = arith.constant dense<256> : tensor<4x4xi32>
+    %loop:3 = scf.for %iv = %loop_zero to %trips step %one iter_args(%acc = %zero, %pa = %ap, %pb = %bp)
+        -> (tensor<4x4xf32>, tensor<4x4x!tt.ptr<f32>>, tensor<4x4x!tt.ptr<f32>>) : i32 {
+      %a = tt.load %pa, %mask, %zero : tensor<4x4x!tt.ptr<f32>>
+      %b = tt.load %pb : tensor<4x4x!tt.ptr<f32>>
+      %next = tt.dot %a, %b, %acc : tensor<4x4xf32> * tensor<4x4xf32> -> tensor<4x4xf32>
+      %an = tt.addptr %pa, %da : tensor<4x4x!tt.ptr<f32>>, tensor<4x4xi32>
+      %bn = tt.addptr %pb, %db : tensor<4x4x!tt.ptr<f32>>, tensor<4x4xi32>
+      scf.yield %next, %an, %bn : tensor<4x4xf32>, tensor<4x4x!tt.ptr<f32>>, tensor<4x4x!tt.ptr<f32>>
+    }
+    tt.store %cp, %loop#0, %mask : tensor<4x4x!tt.ptr<f32>>
+    tt.return
+  }
+}'''
+    module = parse(tmp_path, source)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, None)
+    assert report['cv_lowering'] == 'm_concat_matmul_uniform_control', report
+    assert module.verify()
+    ops = _ops_by_name(module)
+    loop, = ops['scf.for']
+    dot, = ops['tt.dot']
+    a, b = ops['tt.load']
+    store, = ops['tt.store']
+    body = dot.get_block()
+    assert dot.get_operand(2).id() == body.arg(1).id()
+    updates = [op for op in ops['tt.addptr'] if op.get_block().id() == body.id()]
+    assert len(updates) == 2
+    for index, (load, update) in enumerate(zip((a, b), updates)):
+        assert load.get_operand(0).id() == update.get_operand(0).id() == body.arg(2 + index).id()
+    assert a.get_num_operands() == 3 and store.get_num_operands() == 3
+    assert store.get_operand(1).id() == loop.get_result(0).id()
+    assert a.get_operand(1).id() == store.get_operand(2).id()
+    assert 'tensor<8x4xf32> * tensor<4x4xf32> -> tensor<8x4xf32>' in str(module)
+
+
+@pytest.mark.parametrize('batch_mma', [None, True])
+def test_batch_mma_keeps_loop_carried_dot_on_static_lanes(tmp_path, batch_mma):
+    module = parse(tmp_path, _cv_ir('batch-loop'))
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, batch_mma)
     assert report['compile_status'] == 'REWRITTEN', report
     assert report['cv_lowering'] == 'static_uniform_control_lanes_v1'
+    if batch_mma:
+        reason = json.loads(report['guard_json'])['cv_loop_fusion_rejection']
+        assert reason == 'CV_BATCH_CONTROL_ACCUMULATOR_NOT_VALIDATED'
+    assert module.verify()
+    assert str(module).count('scf.for ') == 2
     assert 'tt.cv_batch_full_mkn' not in str(module)
+
+
+@pytest.mark.parametrize('delta', [None, -32])
+def test_batch_mma_zero_accumulator_transposes_masked_load_inside_loop(tmp_path, delta):
+    source = _cv_ir('batch-loop').replace('tt.dot %av, %bv, %carry', 'tt.dot %av, %bv, %zero')
+    if delta is not None:
+        source = source.replace('%dot = scf.for', f"""%stride = arith.constant dense<{delta}> : tensor<4x8xi32>
+    %dot:2 = scf.for""").replace('iter_args(%carry = %zero) -> (tensor<4x4xf32>)',
+                               'iter_args(%carry = %zero, %pa = %ptr) -> (tensor<4x4xf32>, tensor<4x8x!tt.ptr<f32>>)')
+        source = source.replace('tt.load %ptr,', 'tt.load %pa,')
+        source = source.replace('tt.store %cptr, %dot :', 'tt.store %cptr, %dot#0 :')
+        source = source.replace('scf.yield %next : tensor<4x4xf32>', """
+    %next_a = tt.addptr %pa, %stride : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>
+    scf.yield %next, %next_a : tensor<4x4xf32>, tensor<4x8x!tt.ptr<f32>>""")
+    module = parse(tmp_path, source)
+    report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, True)
+    assert report['cv_lowering'] == 'rank3_uniform_control_batch_v1', report
+    assert module.verify()
+    ops = _ops_by_name(module)
+    loop, = ops['scf.for']
+    gate, = ops['scf.if']
+    load, = ops['tt.load']
+    restored, transposed = ops['tt.trans']
+    dot, = ops['tt.dot']
+    store, = ops['tt.store']
+    assert load.get_num_operands() == 3
+    assert str(load.get_operand(0).get_type()) == 'tensor<2x8x4x!tt.ptr<f32>>'
+    assert str(load.get_operand(1).get_type()) == 'tensor<2x8x4xi1>'
+    assert str(load.get_operand(2).get_type()) == 'tensor<2x8x4xf32>'
+    assert restored.get_operand(0).id() == load.get_result(0).id()
+    assert transposed.get_operand(0).id() == restored.get_result(0).id()
+    assert dot.get_operand(0).id() == restored.get_result(0).id()
+    assert dot.get_operand(1).id() == transposed.get_result(0).id()
+    # The zero-trip branch must return the original loop initializer.
+    empty, = [op for op in ops['scf.yield'] if op.get_block().get_parent().id() == gate.get_region(1).id()]
+    assert empty.get_operand(0).id() == loop.get_operand(3).id()
+    assert store.get_operand(1).id() == gate.get_result(0).id()
+    if delta is not None:
+        assert empty.get_operand(1).id() == loop.get_operand(4).id()
+        iteration, = ops['arith.divui']
+        offset, = [op for op in ops['arith.muli'] if op.get_operand(0).id() == iteration.get_result(0).id()]
+        assert str(offset.get_result(0).get_type()) == 'i64'
+        assert f'arith.constant {delta} : i64' in str(module)
 
 
 def test_prepared_batch_mma_resolves_default_only_after_target_proof():
