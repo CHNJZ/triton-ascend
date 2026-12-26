@@ -27,6 +27,8 @@ add_triton_library(TritonToGraph
   BlockBatching/BatchAnalysis.cpp
   BlockBatching/BatchRewriteFinalizer.cpp
   BlockBatching/BatchRewrite.cpp
+  BlockBatching/CVLegality.cpp
+  BlockBatching/CVMemory.cpp
   BlockBatching/CVSpatial.cpp
   GraphOptimizationPass.cpp
   LayoutMemoryCompatibilityPass.cpp

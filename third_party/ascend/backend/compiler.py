@@ -407,6 +407,16 @@ def make_ttir(mod, metadata, opt):
     passes.common.add_inliner(pm)
     # passes.ttir.add_rewrite_tensor_pointer(pm)
     passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
+    batching = getattr(opt, "block_batching_factor", 1) > 1
+    if batching:
+        if opt.debug:
+            get_dump_manager(metadata['hash']).put(str(mod), 'block_batching.raw.ttir', binary=False)
+        # Inlining exposes zero initializers and folds one-trip loops. Record
+        # independent products before CombineDotAdd turns their sum into C.
+        pm.run(mod, 'block_batching_inline')
+        products = ascend.passes.ttir.capture_cv_products(mod)
+        pm = ir.pass_manager(mod.context)
+        pm.enable_debug()
     passes.ttir.add_combine(pm)
     passes.common.add_canonicalizer(pm)
     passes.ttir.add_reorder_broadcast(pm)
@@ -414,11 +424,9 @@ def make_ttir(mod, metadata, opt):
     passes.common.add_licm(pm)
     passes.common.add_symbol_dce(pm)
     passes.ttir.add_loop_unroll(pm)
-    if getattr(opt, "block_batching_factor", 1) > 1:
+    if batching:
         # Rewrite only the candidate's normalized frontend IR. The bundle
         # controller retains an independently compiled original baseline.
-        if opt.debug:
-            get_dump_manager(metadata['hash']).put(str(mod), 'block_batching.raw.ttir', binary=False)
         pm.run(mod, 'block_batching_normalize')
         if opt.debug:
             get_dump_manager(metadata['hash']).put(str(mod), 'block_batching.normalized.ttir', binary=False)
@@ -442,7 +450,8 @@ def make_ttir(mod, metadata, opt):
         if batch_matmul is None and not opt.target_arch.startswith("Ascend950"):
             batch_matmul = False
         report = dict(
-            rewrite(mod, opt.block_batching_factor, opt.block_batching_axis, layout_policy, cv, cv and batch_matmul))
+            rewrite(mod, opt.block_batching_factor, opt.block_batching_axis, layout_policy, cv, cv and batch_matmul,
+                    cv_products=products if cv else None))
         # Selection is done; hivmc rejects hacc.* module attrs it does not know.
         _remove_attr = getattr(ascend.ir, "remove_attr", None)
         if _remove_attr is not None:

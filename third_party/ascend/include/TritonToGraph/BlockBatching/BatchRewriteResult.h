@@ -10,8 +10,7 @@ struct BatchMappedEffect {
   llvm::SmallVector<unsigned, 0> generatedIDs;
 };
 class BatchRewriteFinalizer;
-// Record exactly which validation was performed. Matrix lowering retains its
-// existing structured proof; it does not claim per-effect provenance checking.
+// Both routes check effects. StructuredMatrix also carries the CV extensions.
 enum class BatchVerification { EffectCorrespondence, StructuredMatrix };
 // Only the IR finalizer can create a completed result. No IR handle survives.
 class BatchAppliedRewrite {

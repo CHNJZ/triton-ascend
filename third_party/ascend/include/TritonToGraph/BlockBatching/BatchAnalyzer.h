@@ -6,6 +6,9 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 namespace mlir::triton::cfg {
 unsigned getBatchIndexBitWidth(ModuleOp module);
+LogicalResult planBatchMemoryEffects(Block &block,
+                                     BatchRewriteWorkspace &access,
+                                     Operation *&diagnosticOp);
 class BatchAnalyzer {
   using E = BatchExprRef;
   using Axes = SmallVector<E>;

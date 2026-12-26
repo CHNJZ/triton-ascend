@@ -47,17 +47,18 @@ BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::sequentialIterations(
 BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::matrixLanes(
     ModuleOp module, std::shared_ptr<const BatchPlan> plan,
     unsigned originalArgCount, StringRef matrixGuard,
+    ArrayRef<MatrixEffect> matrixEffects,
     SmallVector<BatchLayoutResult, 0> layouts) {
   return createChecked(module, std::move(plan), originalArgCount,
                        std::move(layouts), BatchVerification::StructuredMatrix,
-                       BatchSchedule::ProgramLanes, matrixGuard);
+                       BatchSchedule::ProgramLanes, matrixGuard, matrixEffects);
 }
 
 BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
     ModuleOp module, std::shared_ptr<const BatchPlan> plan,
     unsigned originalArgCount, SmallVector<BatchLayoutResult, 0> layouts,
     BatchVerification verification, BatchSchedule schedule,
-    StringRef matrixGuard) {
+    StringRef matrixGuard, ArrayRef<MatrixEffect> matrixEffects) {
   using Result = BatchResult<BatchAppliedRewrite>;
   auto fail = [](StringRef reason) {
     return Result::error({reason.str(), "finalize", {}, {}, {}, {}});
@@ -115,36 +116,55 @@ BatchResult<BatchAppliedRewrite> BatchRewriteFinalizer::createChecked(
     for (auto &entry : *object)
       if (entry.first.str().compare(0, 3, "cv_") == 0)
         extensions[entry.first.str()] = std::move(entry.second);
-  } else {
-    // Source memory policy is authoritative even after the original IR is gone.
-    const auto &facts = plan->facts();
-    for (unsigned id = 0; id < facts.accesses().size(); ++id)
-      mappings.push_back({id, {}});
-    unsigned targetID = 0;
-    auto matched = function.walk([&](Operation *op) -> WalkResult {
-      if (!isa<triton::LoadOp, triton::StoreOp>(op))
-        return WalkResult::advance();
-      auto id = op->getAttrOfType<IntegerAttr>(effectID);
-      if (!id || id.getInt() < 0 ||
-          static_cast<size_t>(id.getInt()) >= mappings.size() ||
-          !matchesSourcePolicy(op, facts.access(id.getInt())))
-        return WalkResult::interrupt();
-      op->removeAttr(effectID);
-      mappings[id.getInt()].generatedIDs.push_back(targetID++);
+  }
+  const auto &facts = plan->facts();
+  const size_t sourceCount = facts.accesses().size();
+  const size_t copies =
+      plan->strategy() == BatchStrategy::MatrixStaticLanes ? plan->factor() : 1;
+  if (matrix && matrixEffects.size() != sourceCount * copies)
+    return fail("incomplete finalized CV effect bindings");
+  for (unsigned id = 0; id < sourceCount; ++id)
+    mappings.push_back({id, {}});
+  unsigned targetID = 0;
+  auto matched = function.walk([&](Operation *op) -> WalkResult {
+    if (!isa<triton::LoadOp, triton::StoreOp>(op))
       return WalkResult::advance();
-    });
-    if (matched.wasInterrupted() || plan->effects().size() != mappings.size())
-      return fail("invalid finalized VV effect correspondence");
-    for (const auto &effect : mappings) {
-      size_t count = effect.generatedIDs.size();
-      bool grouped = plan->preservesGrid() &&
-                     llvm::is_contained(facts.access(effect.accessID).loopIDs,
-                                        plan->groupedLoop()->id);
-      if (grouped ? (count != static_cast<size_t>(plan->factor()) &&
-                     count != static_cast<size_t>(plan->factor() + 1))
-                  : count != 1)
-        return fail("invalid finalized VV effect multiplicity");
+    unsigned id;
+    if (matrix) {
+      // Static clones are lane-major. A concatenated or rank-three tile
+      // implements all lanes with a single copy of each source access.
+      if (targetID >= matrixEffects.size())
+        return WalkResult::interrupt();
+      auto expected = matrixEffects[targetID];
+      if (expected.operation != op || expected.block != op->getBlock())
+        return WalkResult::interrupt();
+      id = targetID % sourceCount;
+    } else {
+      auto attr = op->getAttrOfType<IntegerAttr>(effectID);
+      if (!attr || attr.getInt() < 0 ||
+          static_cast<size_t>(attr.getInt()) >= sourceCount)
+        return WalkResult::interrupt();
+      id = attr.getInt();
+      op->removeAttr(effectID);
     }
+    if (!matchesSourcePolicy(op, facts.access(id)))
+      return WalkResult::interrupt();
+    mappings[id].generatedIDs.push_back(targetID++);
+    return WalkResult::advance();
+  });
+  if (matched.wasInterrupted() || plan->effects().size() != sourceCount)
+    return fail(matrix ? "invalid finalized CV effect correspondence"
+                       : "invalid finalized VV effect correspondence");
+  for (const auto &effect : mappings) {
+    size_t count = effect.generatedIDs.size();
+    bool grouped = plan->preservesGrid() &&
+                   llvm::is_contained(facts.access(effect.accessID).loopIDs,
+                                      plan->groupedLoop()->id);
+    if (grouped ? (count != static_cast<size_t>(plan->factor()) &&
+                   count != static_cast<size_t>(plan->factor() + 1))
+                : count != copies)
+      return fail(matrix ? "invalid finalized CV effect multiplicity"
+                         : "invalid finalized VV effect multiplicity");
   }
   if (failed(verify(module)))
     return fail("invalid finalized batch IR");

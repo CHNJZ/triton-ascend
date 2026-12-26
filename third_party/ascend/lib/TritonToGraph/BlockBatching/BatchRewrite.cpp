@@ -12,6 +12,8 @@
 #include "TritonToGraph/BlockBatching/BatchRequest.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteFinalizer.h"
 #include "TritonToGraph/BlockBatching/BatchRewriteWorkspace.h"
+#include "TritonToGraph/BlockBatching/CVLegality.h"
+#include "TritonToGraph/BlockBatching/CVMemory.h"
 #include "TritonToGraph/BlockBatching/CVSpatial.h"
 #include "TritonToGraph/BlockBatching/ControlFlowModels.h"
 #include "TritonToGraph/BlockBatching/ElementwiseModels.h"
@@ -24,7 +26,6 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -38,212 +39,12 @@
 
 namespace mlir::triton::cfg {
 namespace {
-using J = llvm::json::Value;
-using A = llvm::json::Array;
-
 Type scalar(Type type) {
   if (auto tensor = dyn_cast<RankedTensorType>(type))
     return tensor.getElementType();
   return type;
 }
 
-bool isSelectedProgramDivision(Operation *op, int axis) {
-  if (!isa<arith::DivSIOp, arith::RemSIOp>(op))
-    return false;
-  auto pid = op->getOperand(0).getDefiningOp<triton::GetProgramIdOp>();
-  return pid && static_cast<int>(pid.getAxis()) == axis;
-}
-
-std::optional<int64_t> programDivisor(Operation *op) {
-  auto constant = op->getOperand(1).getDefiningOp<arith::ConstantOp>();
-  auto value =
-      constant ? dyn_cast<IntegerAttr>(constant.getValue()) : IntegerAttr{};
-  if (!value || !value.getType().isInteger(32))
-    return std::nullopt;
-  return value.getInt();
-}
-
-// Recover a pointer recurrence's affine address without carrying a complete
-// tensor of offsets into the consumer. Only an exact, constant-splat addptr
-// backedge qualifies. Unknown or conditional updates retain their old form.
-Value rebuildCVPointerRecurrence(Value argument, Value initial, Value yielded,
-                                 scf::ForOp loop, IRRewriter &rewriter) {
-  if (!isa<triton::PointerType>(scalar(argument.getType())))
-    return {};
-  auto update = yielded.getDefiningOp<triton::AddPtrOp>();
-  if (!update || update.getPtr() != argument)
-    return {};
-  Value offset = update.getOffset();
-  while (Operation *op = offset.getDefiningOp()) {
-    if (!isa<triton::SplatOp, triton::BroadcastOp, triton::ExpandDimsOp>(op))
-      break;
-    offset = op->getOperand(0);
-  }
-  auto constant = offset.getDefiningOp<arith::ConstantOp>();
-  if (!constant)
-    return {};
-  Attribute attr = constant.getValue();
-  if (auto dense = dyn_cast<DenseIntElementsAttr>(attr)) {
-    if (!dense.isSplat())
-      return {};
-    attr = dense.getSplatValue<Attribute>();
-  }
-  auto delta = dyn_cast<IntegerAttr>(attr);
-  if (!delta || delta.getValue().getBitWidth() > 64)
-    return {};
-  Type ivType = loop.getInductionVar().getType();
-  auto integer = dyn_cast<IntegerType>(ivType);
-  if (!ivType.isIndex() && (!integer || integer.getWidth() > 64))
-    return {};
-  OpBuilder::InsertionGuard guard(rewriter);
-  rewriter.setInsertionPointToStart(loop.getBody());
-  Location loc = update.getLoc();
-  auto asI64 = [&](Value value) -> Value {
-    if (ivType.isIndex())
-      return rewriter.create<arith::IndexCastOp>(loc, rewriter.getI64Type(),
-                                                 value);
-    if (integer.getWidth() < 64)
-      return rewriter.create<arith::ExtSIOp>(loc, rewriter.getI64Type(), value);
-    return value;
-  };
-  Value distance = rewriter.create<arith::SubIOp>(
-      loc, asI64(loop.getInductionVar()), asI64(loop.getLowerBound()));
-  // The accepted loop has a positive step. Unsigned distance also represents
-  // a signed range spanning zero without introducing signed-overflow flags.
-  Value iteration =
-      rewriter.create<arith::DivUIOp>(loc, distance, asI64(loop.getStep()));
-  Value advance = rewriter.create<arith::ConstantIntOp>(
-      loc, delta.getValue().getSExtValue(), 64);
-  Value displacement = rewriter.create<arith::MulIOp>(loc, iteration, advance);
-  // Repeated i32 addptr deltas are sign-extended for each pointer addition.
-  // Accumulate in i64, not i32: truncating the total could change an address
-  // after crossing 2 Gi elements even though each individual delta fits i32.
-  if (auto tensor = dyn_cast<RankedTensorType>(initial.getType()))
-    displacement = rewriter.create<triton::SplatOp>(
-        loc, RankedTensorType::get(tensor.getShape(), rewriter.getI64Type()),
-        displacement);
-  return rewriter.create<triton::AddPtrOp>(loc, initial.getType(), initial,
-                                           displacement);
-}
-
-// A constant derivative in the original byte-address expression. The launch
-// guard still proves no-wrap and all accessed addresses; this only chooses a
-// representation for the same load. Dynamic/unproved strides are not guessed.
-std::optional<int64_t> coordinateStride(BatchExprRef expr, int axis,
-                                        unsigned &budget) {
-  using K = BatchExpr;
-  if (!expr || !budget)
-    return std::nullopt;
-  --budget;
-  switch (expr->kind) {
-  case K::Constant:
-  case K::Argument:
-  case K::Program:
-  case K::ProgramQuotient:
-  case K::ProgramRemainder:
-  case K::Grid:
-  case K::Induction:
-    return 0;
-  case K::Coordinate:
-    return expr->value == axis ? 1 : 0;
-  case K::ExtSI:
-    return coordinateStride(expr->lhs, axis, budget);
-  case K::Add:
-  case K::Sub:
-  case K::Mul: {
-    auto a = coordinateStride(expr->lhs, axis, budget);
-    auto b = coordinateStride(expr->rhs, axis, budget);
-    if (!a || !b)
-      return std::nullopt;
-    int64_t result;
-    if (expr->kind == K::Mul) {
-      if (!*a && !*b)
-        return 0;
-      if (!*b && expr->rhs->kind == K::Constant &&
-          !llvm::MulOverflow(*a, expr->rhs->value, result))
-        return result;
-      if (!*a && expr->lhs->kind == K::Constant &&
-          !llvm::MulOverflow(*b, expr->lhs->value, result))
-        return result;
-      return std::nullopt;
-    }
-    bool overflow = expr->kind == K::Add ? llvm::AddOverflow(*a, *b, result)
-                                         : llvm::SubOverflow(*a, *b, result);
-    return overflow ? std::nullopt : std::optional<int64_t>(result);
-  }
-  default:
-    return std::nullopt;
-  }
-}
-
-// Reindex a pure address/predicate DAG, not a tensor-of-pointers transpose sent
-// to the memory converter. Expand-dimension axes are permuted with their
-// coordinates. A failed construction is discarded by the transactional outer
-// rewrite.
-Value permuteAddress(Value value, ArrayRef<int32_t> order, IRRewriter &rewriter,
-                     unsigned &budget) {
-  auto type = dyn_cast<RankedTensorType>(value.getType());
-  if (!type)
-    return value;
-  if (type.getRank() != static_cast<int>(order.size()) || !budget)
-    return {};
-  --budget;
-  if (llvm::all_of(llvm::enumerate(order), [](auto entry) {
-        return entry.index() == static_cast<unsigned>(entry.value());
-      }))
-    return value;
-  Operation *op = value.getDefiningOp();
-  if (!op || op->getNumResults() != 1)
-    return {};
-  SmallVector<int64_t> shape;
-  for (int axis : order)
-    shape.push_back(type.getDimSize(axis));
-  auto target = RankedTensorType::get(shape, type.getElementType());
-  if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
-    auto dense = dyn_cast<DenseElementsAttr>(constant.getValue());
-    if (!dense || !dense.isSplat())
-      return {};
-    return rewriter.create<arith::ConstantOp>(op->getLoc(), target,
-                                              dense.reshape(target));
-  }
-  if (auto trans = dyn_cast<triton::TransOp>(op)) {
-    SmallVector<int32_t> composed;
-    for (int axis : order)
-      composed.push_back(trans.getOrder()[axis]);
-    return permuteAddress(trans.getSrc(), composed, rewriter, budget);
-  }
-  SmallVector<Value> operands;
-  NamedAttrList attrs(op->getAttrs());
-  if (auto expand = dyn_cast<triton::ExpandDimsOp>(op)) {
-    int oldAxis = expand.getAxis();
-    SmallVector<int32_t> sourceOrder;
-    for (auto [index, axis] : llvm::enumerate(order)) {
-      if (axis == oldAxis)
-        attrs.set("axis", rewriter.getI32IntegerAttr(index));
-      else
-        sourceOrder.push_back(axis - (axis > oldAxis));
-    }
-    operands.push_back(
-        permuteAddress(expand.getSrc(), sourceOrder, rewriter, budget));
-  } else {
-    auto name = op->getName().getStringRef();
-    if (name != "tt.splat" && name != "tt.broadcast" && name != "tt.addptr" &&
-        name != "arith.addi" && name != "arith.subi" && name != "arith.muli" &&
-        name != "arith.divsi" && name != "arith.remsi" &&
-        name != "arith.extsi" && name != "arith.extui" &&
-        name != "arith.trunci" && name != "arith.cmpi" && name != "arith.andi")
-      return {};
-    for (Value operand : op->getOperands())
-      operands.push_back(permuteAddress(operand, order, rewriter, budget));
-  }
-  if (llvm::any_of(operands, [](Value operand) { return !operand; }))
-    return {};
-  OperationState state(op->getLoc(), op->getName());
-  state.addOperands(operands);
-  state.addTypes(target);
-  state.addAttributes(attrs.getAttrs());
-  return rewriter.create(state)->getResult(0);
-}
 bool supportedType(Type type, unsigned indexBits = 0) {
   if (auto tensor = dyn_cast<RankedTensorType>(type)) {
     if (tensor.getEncoding() || !tensor.hasStaticShape())
@@ -343,259 +144,60 @@ void normalizeIdentityReductionReshapes(triton::FuncOp function) {
   }
 }
 
-// This proof authorizes no reordering or synchronization: the store's value
-// already consumes the read through ordinary SSA dataflow. Do not infer a
-// dependency from source order, a shared root, another load, or a region
-// result.
-bool hasPureDataDependency(Value value, Value read) {
-  SmallVector<Value> pending{value};
-  llvm::DenseSet<Value> visited;
-  unsigned budget = 8192;
-  while (!pending.empty() && budget--) {
-    Value current = pending.pop_back_val();
-    if (current == read)
-      return true;
-    if (!visited.insert(current).second)
-      continue;
-    Operation *producer = current.getDefiningOp();
-    if (producer && producer->getNumRegions() == 0 &&
-        isMemoryEffectFree(producer))
-      llvm::append_range(pending, producer->getOperands());
-  }
-  return false;
-}
+// A second sandbox may only implement the specific fallback that triggered it.
+struct CVRetry {
+  BatchStrategy only;
+  StringRef reason;
+};
 
-// This is an eligibility proof, distinct from the conservative byte-domain
-// proof (which may ignore unknown masks). Never admit a data-loaded predicate
-// merely because ignoring it gives an in-bounds rectangular memory footprint.
-bool structuredMaskExpr(const BatchExprRef &expr,
-                        bool allowUniformInduction = false) {
-  if (!expr)
-    return true;
-  using K = BatchExpr;
-  switch (expr->kind) {
-  case K::Constant:
-  case K::Argument:
-  case K::Program:
-  case K::ProgramQuotient:
-  case K::ProgramRemainder:
-  case K::Grid:
-  case K::Coordinate:
-  case K::True:
-  case K::False:
-    return true;
-  case K::Add:
-  case K::Sub:
-  case K::Mul:
-  case K::ExtSI:
-  case K::ExtUI:
-  case K::Trunc:
-  case K::And:
-  case K::SLT:
-  case K::ULT:
-  case K::EQ:
-  case K::MinSI:
-  case K::MaxSI:
-    return structuredMaskExpr(expr->lhs, allowUniformInduction) &&
-           structuredMaskExpr(expr->rhs, allowUniformInduction);
-  case K::Induction:
-    return allowUniformInduction;
-  case K::Unknown:
-    return false;
-  }
-  return false;
-}
+// All handles here refer to one private sandbox. Record the target of each
+// original access before erasing anything. Static lanes append one complete
+// set per program, using the clone's independent IRMapping.
+struct BatchRewriter {
+  ModuleOp module;
+  triton::FuncOp function;
+  const BatchRequest &request;
+  BatchRewriteWorkspace &workspace;
+  BatchRewriteReport &report;
+  ArrayRef<Operation *> originals;
+  ArrayRef<Operation *> validated;
+  unsigned originalArgCount;
+  scf::ForOp programLoopOp{};
+  SmallVector<MatrixEffect, 0> effects{};
+  Value group{};
+  std::optional<BatchDiagnostic> refusal{};
 
-// The byte-domain summary deliberately ignores predicates it cannot use to
-// tighten a footprint (for example a block pointer's signed lower bound).
-// That does not make an integer-coordinate predicate data-dependent. For the
-// exact rank-two clone path, prove its SSA origin separately while retaining
-// the stronger, conservative memory-domain guard. No predicate is rewritten
-// or erased, and a device-loaded value cannot enter this grammar.
-bool structuredControlMask(Value value, triton::FuncOp function,
-                           const BatchRewriteWorkspace &control,
-                           unsigned &budget) {
-  if (!budget)
-    return false;
-  --budget;
-  if (auto arg = dyn_cast<BlockArgument>(value)) {
-    if (arg.getOwner() == &function.getBody().front())
-      return isa<IntegerType>(arg.getType());
-    auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
-    return loop && arg == loop.getInductionVar() && !control.isVarying(arg);
+  LogicalResult decline(Operation *op, StringRef why) {
+    refusal = snapshotBatchDiagnostic(op, "rewrite", why);
+    return failure();
   }
-  Operation *op = value.getDefiningOp();
-  if (!op || !isa<IntegerType>(scalar(value.getType())))
-    return false;
-  if (isa<arith::ConstantOp, triton::GetProgramIdOp, triton::GetNumProgramsOp,
-          triton::MakeRangeOp>(op))
-    return true;
-  if (!isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::ExtSIOp,
-           arith::ExtUIOp, arith::TruncIOp, arith::CmpIOp, arith::AndIOp,
-           arith::OrIOp, arith::XOrIOp, arith::MinSIOp, arith::MaxSIOp,
-           arith::DivSIOp, arith::RemSIOp, arith::DivUIOp, arith::RemUIOp,
-           triton::SplatOp, triton::ExpandDimsOp, triton::BroadcastOp,
-           triton::TransOp, triton::ReshapeOp>(op))
-    return false;
-  return llvm::all_of(op->getOperands(), [&](Value operand) {
-    return structuredControlMask(operand, function, control, budget);
-  });
-}
-
-// First masked batch-MMA contract: a conjunction of rectangular upper bounds,
-// identical for all lanes of the merged program axis. Ragged per-batch bounds
-// need a different memory lowering and are deliberately not inferred here.
-bool batchUniformExpr(const BatchExprRef &expr, int axis) {
-  if (!expr)
-    return true;
-  using K = BatchExpr;
-  if ((expr->kind == K::Program || expr->kind == K::ProgramQuotient ||
-       expr->kind == K::ProgramRemainder) &&
-      expr->value == axis)
-    return false;
-  return batchUniformExpr(expr->lhs, axis) && batchUniformExpr(expr->rhs, axis);
-}
-
-bool rectangularBatchMask(const BatchExprRef &expr, int axis, unsigned rank) {
-  using K = BatchExpr;
-  if (!expr || expr->kind == K::True || expr->kind == K::False)
-    return true;
-  if (!batchUniformExpr(expr, axis))
-    return false;
-  if (expr->kind == K::And)
-    return rectangularBatchMask(expr->lhs, axis, rank) &&
-           rectangularBatchMask(expr->rhs, axis, rank);
-  if (expr->kind != K::SLT && expr->kind != K::ULT)
-    return false;
-  // The canonical -1 < coordinate lower bound must be true on the full
-  // original box, as checked by the existing byte-domain contract. It is
-  // never used to shorten a prefix or to remove the source load mask.
-  bool nonnegative = expr->kind == K::SLT && expr->lhs &&
-                     expr->lhs->kind == K::Constant && expr->lhs->value == -1;
-  unsigned coordinates = 0;
-  for (unsigned dim = 0; dim < rank; ++dim) {
-    unsigned budget = 4096;
-    auto left = coordinateStride(expr->lhs, dim, budget);
-    auto right = coordinateStride(expr->rhs, dim, budget);
-    if (!left || !right)
-      return false;
-    if (nonnegative) {
-      if (*left || (*right != 0 && *right != 1))
-        return false;
-      coordinates += *right != 0;
-      continue;
-    }
-    if (*right || (*left != 0 && *left != 1))
-      return false;
-    coordinates += *left != 0;
+  FailureOr<BatchRewriteReport> failureReport() {
+    if (!refusal)
+      return failure();
+    applyBatchDiagnostic(report, *refusal);
+    return report;
   }
-  return nonnegative ? coordinates <= 1 : coordinates == 1;
-}
 
-bool constantTrueMask(Value mask) {
-  auto c = mask.getDefiningOp<arith::ConstantOp>();
-  auto dense =
-      c ? dyn_cast<DenseIntElementsAttr>(c.getValue()) : DenseIntElementsAttr{};
-  return dense && dense.isSplat() && dense.getSplatValue<APInt>().isOne();
-}
+  LogicalResult emitLanes(const CVBatchPlan *cvBatch);
+  LogicalResult clonePrograms();
+  LogicalResult rewriteCV(const CVRewritePlan &cv);
+  LogicalResult finish(bool checkClosure);
 
-bool constantZero(Value value) {
-  // Stock block-pointer normalization materializes scalar zero + tt.splat,
-  // whereas the frontend usually emits a dense zero. Recognize both exact
-  // representations without accepting NaN, nonzero, or device-loaded other.
-  if (auto splat =
-          value ? value.getDefiningOp<triton::SplatOp>() : triton::SplatOp{})
-    value = splat.getSrc();
-  auto c =
-      value ? value.getDefiningOp<arith::ConstantOp>() : arith::ConstantOp{};
-  if (c) {
-    if (auto scalar = dyn_cast<FloatAttr>(c.getValue()))
-      return scalar.getValue().isZero();
-    if (auto scalar = dyn_cast<IntegerAttr>(c.getValue()))
-      return scalar.getValue().isZero();
-    if (auto integer = dyn_cast<DenseIntElementsAttr>(c.getValue()))
-      return integer.isSplat() && integer.getSplatValue<APInt>().isZero();
+  void recordEffects(const IRMapping &mapped) {
+    for (Operation *source : workspace.sourceAccesses())
+      effects.push_back({mapped.lookupOrNull(source),
+                         mapped.lookupOrNull(source->getBlock())});
   }
-  auto dense =
-      c ? dyn_cast<DenseFPElementsAttr>(c.getValue()) : DenseFPElementsAttr{};
-  return dense && dense.isSplat() && dense.getSplatValue<APFloat>().isZero();
-}
-
-// Describe which original load coordinates feed dot M/K and K/N. The launch
-// proof permits output tails only: no observed result may consume an undefined
-// reduction lane from the packaged masked batch-DMA implementation.
-std::optional<llvm::json::Object>
-cvMaskContract(ArrayRef<Operation *> originals,
-               const BatchRewriteWorkspace &access) {
-  Operation *dot = nullptr;
-  bool multiple = false;
-  for (auto *top : originals)
-    top->walk([&](Operation *op) {
-      if (!isa<triton::DotOp>(op))
-        return;
-      if (dot)
-        multiple = true;
-      dot = op;
-    });
-  if (!dot || multiple)
-    return std::nullopt;
-  const auto &ids = access.sourceIDsByOp();
-  A inputs, outputs;
-  for (unsigned operand = 0; operand < 2; ++operand) {
-    Value value = dot->getOperand(operand);
-    SmallVector<int32_t> axes{0, 1};
-    unsigned budget = 4096;
-    while (true) {
-      auto type = dyn_cast<RankedTensorType>(value.getType());
-      Operation *op = value.getDefiningOp();
-      if (!budget-- || !type || type.getRank() != 2 || !op)
-        return std::nullopt;
-      if (isa<triton::LoadOp>(op)) {
-        auto it = ids.find(op);
-        if (it == ids.end())
-          return std::nullopt;
-        inputs.push_back(llvm::json::Object{{"access", it->second},
-                                            {"operand", operand},
-                                            {"axes", A{axes[0], axes[1]}}});
-        break;
-      }
-      if (auto trans = dyn_cast<triton::TransOp>(op)) {
-        for (auto &axis : axes)
-          axis = trans.getOrder()[axis];
-        value = trans.getSrc();
-      } else if (isa<arith::ExtFOp, arith::TruncFOp>(op)) {
-        value = op->getOperand(0);
-      } else {
-        return std::nullopt;
-      }
-    }
-  }
-  for (auto [id, fact] : llvm::enumerate(access.facts->accesses())) {
-    if (!fact.write)
-      continue;
-    auto store = dyn_cast<triton::StoreOp>(access.sourceAccesses()[id]);
-    if (!store)
-      return std::nullopt;
-    outputs.push_back(static_cast<int64_t>(id));
-  }
-  if (outputs.empty())
-    return std::nullopt;
-  return llvm::json::Object{{"version", 1},
-                            {"inputs", std::move(inputs)},
-                            {"outputs", std::move(outputs)}};
-}
+};
 
 // Retain rank-two masked lowering. There is no new tensor lane axis and no
 // speculative memory access: clone the complete original body, including
 // uniform regions and their loop-carried values, independently for each lane
 // with p = group * F + lane. The dispatcher proves full groups, and the
 // original access guard proves bounds, no overflow and disjoint effects.
-LogicalResult rewriteStructuredCV(ModuleOp module, triton::FuncOp function,
-                                  ArrayRef<Operation *> originals, int axis,
-                                  int64_t factor) {
-  const unsigned originalArgCount = function.getNumArguments();
-  if (failed(addProgramGridHiddenExtentArguments(function, 3)))
-    return failure();
+LogicalResult BatchRewriter::clonePrograms() {
+  int axis = workspace.acceptedPlan->axis();
+  int64_t factor = request.factor;
   IRRewriter rewriter(module.getContext());
   rewriter.setInsertionPointToStart(&function.getBody().front());
   auto loc = function.getLoc();
@@ -616,6 +218,7 @@ LogicalResult rewriteStructuredCV(ModuleOp module, triton::FuncOp function,
     Value p64 = rewriter.create<arith::AddIOp>(loc, base, l);
     Value p = rewriter.create<arith::TruncIOp>(loc, rewriter.getI32Type(), p64);
     IRMapping mapping;
+    mapping.map(&function.getBody().front(), &function.getBody().front());
     for (Value arg : function.getArguments())
       mapping.map(arg, arg);
     for (Operation *op : originals) {
@@ -651,20 +254,10 @@ LogicalResult rewriteStructuredCV(ModuleOp module, triton::FuncOp function,
       for (Operation *query : queries)
         rewriter.eraseOp(query);
     }
+    recordEffects(mapping);
   }
   rewriter.clone(*originals.back()); // single original void return
-  for (Operation *op : llvm::reverse(originals))
-    rewriter.eraseOp(op);
-  ProgramGridTransformContract contract;
-  contract.version = 3;
-  contract.transforms.push_back({0, axis, factor, false, false});
-  if (failed(setProgramGridTransformContract(module, contract)))
-    return failure();
-  module->setAttr("hacc.block_mapping_owner",
-                  rewriter.getStringAttr("block_batching"));
-  function->setAttr("hacc.block_mapping_owner",
-                    rewriter.getStringAttr("block_batching"));
-  return verify(module);
+  return success();
 }
 
 // Launch extents of the three device grid dimensions, recorded by the backend
@@ -684,54 +277,6 @@ SmallVector<int64_t, 3> staticGridExtents(ModuleOp module) {
   return extents;
 }
 } // namespace
-
-// Shared source analysis, with exactly the existing CV/VV effect rules.
-// The returned obligations own no IR and perform no serialization or rewrite.
-static LogicalResult planBatchMemoryEffects(Block &block,
-                                            BatchRewriteWorkspace &access,
-                                            Operation *&diagnosticOp) {
-  for (auto [id, fact] : llvm::enumerate(access.facts->accesses())) {
-    BatchEffectRule rule =
-        fact.deviceAddress ? BatchEffectRule::ReplicateEffect
-        : fact.isVolatile  ? BatchEffectRule::PreserveVolatile
-        : !fact.write &&
-                !access.isVarying(access.sourceAccesses()[id]->getResult(0))
-            ? BatchEffectRule::ShareInvariantLoad
-        : fact.write ? BatchEffectRule::SupportedEffect
-                     : BatchEffectRule::ReplicateEffect;
-    bool byteDomain =
-        fact.write || fact.isVolatile || fact.normalizedPointer ||
-        !access.isVarying(access.sourceAccesses()[id]->getResult(0));
-    access.pendingEffects.push_back(
-        {static_cast<unsigned>(id), rule,
-         byteDomain ? BatchEffectProof::ByteDomain
-                    : BatchEffectProof::LaneCorrespondence});
-  }
-  // Known intervals retain the runtime disjointness proof. An opaque read
-  // needs no host range when its only observable write is a terminal store
-  // whose value consumes that read. Independent outputs, volatile effects,
-  // region-local reads and writes preceding a read require a stronger proof.
-  SmallVector<triton::StoreOp> writes;
-  bool hasVolatile = false;
-  for (auto [id, fact] : llvm::enumerate(access.facts->accesses())) {
-    if (fact.write)
-      writes.push_back(cast<triton::StoreOp>(access.sourceAccesses()[id]));
-    hasVolatile |= fact.isVolatile;
-  }
-  if (!writes.empty())
-    for (auto [id, fact] : llvm::enumerate(access.facts->accesses()))
-      if (fact.deviceAddress) {
-        diagnosticOp = access.sourceAccesses()[id];
-        auto read = cast<triton::LoadOp>(access.sourceAccesses()[id]);
-        if (writes.size() != 1 || hasVolatile || read->getBlock() != &block ||
-            writes.front()->getBlock() != &block ||
-            !read->isBeforeInBlock(writes.front().getOperation()) ||
-            !hasPureDataDependency(writes.front().getValue(), read.getResult()))
-          return failure();
-        access.pendingTerminalReads.push_back(id);
-      }
-  return success();
-}
 
 // Publishing is separate from rewriting: no unverified intermediate report
 // can supply an executable guard. All strategies use this one codec sink.
@@ -803,9 +348,64 @@ finalizeVvProgramLanes(ModuleOp module, std::shared_ptr<const BatchPlan> plan,
   return publishBatchAppliedRewrite(module, std::move(applied), report);
 }
 
+// Preserve the existing launch extension schema. Eligibility is already
+// known here. These fields do not participate in deciding what is legal.
+static LogicalResult describeCVRewrite(CVRewritePlan &cv, bool controlFlow,
+                                       BatchRewriteReport &report) {
+  auto guard = llvm::json::parse(report.guardJSON);
+  if (!guard) {
+    llvm::consumeError(guard.takeError());
+    return failure();
+  }
+  auto *object = guard->getAsObject();
+  if (!object)
+    return failure();
+  StringRef semantics = "independent_batch";
+  if (cv.spatial) {
+    semantics = "spatial_concatenation";
+    report.cvMode = "spatial_concat_v1";
+    report.cvLowering = cv.spatial->direction == CVAxisRole::M
+                            ? "m_concat_matmul"
+                            : "n_concat_matmul";
+    if (controlFlow)
+      report.cvLowering += "_uniform_control";
+  } else if (cv.strategy == BatchStrategy::MatrixStaticLanes) {
+    semantics = "original_program_clone";
+    if (controlFlow) {
+      report.cvLowering = "static_uniform_control_lanes_v1";
+      (*object)["cv_loop_fusion_rejection"] = cv.fusionRejection;
+    } else if (cv.integer) {
+      report.cvLowering = "static_integer_lanes_v1";
+      (*object)["cv_integer_contract"] =
+          llvm::json::Object{{"version", 1},
+                             {"input_bits", 8},
+                             {"accumulator_bits", 32},
+                             {"lane_semantics", "original_program_clone"},
+                             {"dot_rank", 2}};
+    } else {
+      report.cvLowering = "static_masked_lanes_v1";
+    }
+  } else if (cv.batch) {
+    (*object)["cv_mask_contract"] = std::move(cv.batch->maskContract);
+    report.cvLowering = controlFlow ? "rank3_uniform_control_batch_v1"
+                                    : "rank3_masked_batch_v1";
+  }
+  if (controlFlow)
+    (*object)["cv_control_flow_contract"] = llvm::json::Object{
+        {"version", 1},
+        {"lane_semantics", semantics.str()},
+        {"uniform_bounds", true},
+        {"dot_rank", cv.batch ? 3 : 2},
+        {"for_count", static_cast<int64_t>(report.operations["scf.for"])},
+        {"if_count", static_cast<int64_t>(report.operations["scf.if"])}};
+  report.guardJSON = llvm::formatv("{0}", *guard).str();
+  return success();
+}
+
 static FailureOr<BatchRewriteReport>
 rewriteImpl(ModuleOp module, BatchRequest request,
-            BatchRewriteWorkspace &workspace, bool fuseControlFlow = false) {
+            BatchRewriteWorkspace &workspace,
+            std::optional<CVRetry> retry = std::nullopt) {
   if (!request.isValid())
     return failure();
   BatchRewriteReport report;
@@ -914,20 +514,8 @@ rewriteImpl(ModuleOp module, BatchRequest request,
     if (auto dot = dyn_cast<triton::DotOp>(op)) {
       if (!request.cv)
         return reject("CV_OPT_IN_REQUIRED");
-      auto a = cast<RankedTensorType>(dot.getA().getType());
-      auto b = cast<RankedTensorType>(dot.getB().getType());
-      auto c = cast<RankedTensorType>(dot.getC().getType());
-      if (a.getRank() != 2 || b.getRank() != 2 || c.getRank() != 2)
-        return reject("CV_REQUIRES_RANK_TWO_DOT");
-      auto element = a.getElementType();
-      bool floatingDot =
-          (element.isF16() || element.isBF16() || element.isF32()) &&
-          c.getElementType().isF32();
-      bool integerDot = element.isSignlessInteger(8) &&
-                        c.getElementType().isSignlessInteger(32);
-      if (!(floatingDot || integerDot) || b.getElementType() != element ||
-          dot.getType() != c)
-        return reject("CV_UNSUPPORTED_DOT_TYPE");
+      if (auto reason = validateCVDot(dot); !reason.empty())
+        return reject(reason);
     }
     if (!attrsSupported(&op))
       return reject(name == "tt.extern_elementwise"
@@ -1074,19 +662,55 @@ rewriteImpl(ModuleOp module, BatchRequest request,
     diagnosticOp = analyzer.operation;
     return reject(analyzer.reason);
   }
-  // CV loops do not use the VV program-axis retile proof. All lanes retain
-  // the same bounds, iteration order and independent recurrence state.
-  // Shared operands can only take the rank-two spatial proof, never a
-  // broadcast shared-operand rank-three MMA.
-  if (cvControlFlow)
-    for (Operation *op : validated)
-      if (auto loop = dyn_cast<scf::ForOp>(op))
-        if (control.isVarying(loop.getLowerBound()) ||
-            control.isVarying(loop.getUpperBound()) ||
-            control.isVarying(loop.getStep())) {
-          diagnosticOp = op;
-          return reject("CV_VARYING_LOOP_BOUND");
-        }
+  auto acceptPlan = [&](BatchStrategy strategy,
+                        std::optional<BatchLogicalAxis> logicalAxis,
+                        SmallVector<BatchLayoutPlan, 0> layouts = {}) {
+    auto accepted = BatchPlan::createChecked(
+        facts, axis, request.factor, strategy, logicalAxis, std::move(layouts),
+        std::move(workspace.pendingEffects),
+        std::move(workspace.pendingTerminalReads));
+    if (!accepted.hasValue()) {
+      module.emitError(accepted.diagnostic().reason);
+      return false;
+    }
+    plan = std::move(accepted).takeValue();
+    return true;
+  };
+  const unsigned originalArgCount = function.getNumArguments();
+  BatchRewriter rewriter{module, function,  request,   workspace,
+                         report, originals, validated, originalArgCount};
+  if (request.cv) {
+    StringRef staticReason =
+        retry && retry->only == BatchStrategy::MatrixStaticLanes ? retry->reason
+                                                                 : StringRef{};
+    auto analysis = analyzeCVLegality(function, validated, workspace,
+                                      {axis, request.factor}, request,
+                                      cvControlFlow, staticReason, report);
+    if (!analysis.hasValue()) {
+      if (analysis.status() == decltype(analysis)::Status::InternalError)
+        return module.emitError(analysis.diagnostic().reason), failure();
+      applyBatchDiagnostic(report, analysis.diagnostic());
+      return report;
+    }
+    auto cv = std::move(analysis).takeValue();
+    if (retry && cv.strategy != retry->only)
+      return reject(retry->reason);
+    // CV analysis has proved uniform loop bounds. Program-axis retiming
+    // and sequential-iteration scheduling below are VV-only.
+    if (cv.strategy == BatchStrategy::MatrixStaticLanes &&
+        validated.size() > 8192 / request.factor)
+      return reject("CV_STATIC_LANE_CODE_SIZE_EXCEEDED");
+    if (failed(describeCVRewrite(cv, cvControlFlow, report)))
+      return module.emitError("invalid pending CV guard"), failure();
+    SmallVector<BatchLayoutPlan, 0> layouts;
+    if (cv.strategy == BatchStrategy::MatrixBatch)
+      layouts = planBatchLayouts(access, axis, request.factor);
+    if (!acceptPlan(cv.strategy, std::nullopt, std::move(layouts)))
+      return failure();
+    if (failed(rewriter.rewriteCV(cv)))
+      return rewriter.failureReport();
+    return report;
+  }
   // Gate 0: allow at most one program-axis loop, directly at function top
   // level.
   auto form = checkBatchLoopForm(
@@ -1123,69 +747,9 @@ rewriteImpl(ModuleOp module, BatchRequest request,
 
   auto logicalAxis = std::move(legality).takeValue();
 
-  // CV lowering changes matrix dimensions and may share an operand. The
-  // terminal-read relaxation for VV does not prove those transformations.
-  // Keep CV on the original byte-domain contract until an opaque-address
-  // matrix proof is available.
-  if (request.cv)
-    for (auto [id, fact] : llvm::enumerate(access.facts->accesses()))
-      if (fact.deviceAddress) {
-        diagnosticOp = access.sourceAccesses()[id];
-        return reject("CV_DEVICE_ADDRESS_NOT_PROVEN");
-      }
-  bool sharedCV = false;
-  bool integerCV = false;
-  if (request.cv) {
-    report.cvMode = "independent_batch_v1";
-    for (Operation *op : validated) {
-      if (auto dot = dyn_cast<triton::DotOp>(op)) {
-        integerCV |= cast<RankedTensorType>(dot.getA().getType())
-                         .getElementType()
-                         .isSignlessInteger(8);
-        // Shared operands use a rank-two spatial concatenation proof, never
-        // the unvalidated shared-operand rank-three broadcast lowering.
-        sharedCV |=
-            !control.isVarying(dot.getA()) || !control.isVarying(dot.getB());
-        // Broadcasting a loaded nonzero accumulator triggered a device
-        // exception in the packaged rank-three path. Exactly one varying
-        // operand can only use rank-two spatial concatenation, whose proof must
-        // also establish that the accumulator can be widened along that axis.
-        bool oneOperandVaries =
-            control.isVarying(dot.getA()) != control.isVarying(dot.getB());
-        if (!cvControlFlow && !control.isVarying(dot.getC())) {
-          if (!constantZero(dot.getC()) && !oneOperandVaries) {
-            diagnosticOp = op;
-            return reject("CV_SHARED_ACCUMULATOR_NOT_VALIDATED");
-          }
-        }
-      }
-    }
-  }
   if (failed(planBatchMemoryEffects(block, access, diagnosticOp)))
     return reject("UNPROVEN_MEMORY_NONINTERFERENCE");
   workspace.pendingGuardAxis = axis;
-  if (request.cv) {
-    auto guard = encodeBatchPendingGuard(*facts, workspace.pendingEffects,
-                                         workspace.pendingTerminalReads, axis,
-                                         request.factor);
-    if (!guard)
-      return failure();
-    report.guardJSON = std::move(*guard);
-  }
-  auto acceptPlan = [&](BatchStrategy strategy,
-                        std::optional<BatchLogicalAxis> logicalAxis,
-                        SmallVector<BatchLayoutPlan, 0> layouts = {}) {
-    auto accepted = BatchPlan::createChecked(
-        facts, axis, request.factor, strategy, logicalAxis, std::move(layouts),
-        std::move(workspace.pendingEffects),
-        std::move(workspace.pendingTerminalReads));
-    if (!accepted.hasValue()) {
-      module.emitError(accepted.diagnostic().reason);
-      return false;
-    }
-    plan = std::move(accepted).takeValue();
-    return true;
-  };
   // The same fact/coordinate/legality pipeline handles a single uniform
   // in-program loop as well as the existing cyclic program-axis loop.
   scf::ForOp scheduledLoop = programLoopOp;
@@ -1208,10 +772,9 @@ rewriteImpl(ModuleOp module, BatchRequest request,
                                            : std::nullopt;
     }
   }
-  const unsigned originalArgCount = function.getNumArguments();
   auto loopLowering = selectBatchLoopLowering(
       scheduledFact, scheduledAxis ? &*scheduledAxis : nullptr, request.factor);
-  if (!request.cv && !request.semanticOnly &&
+  if (!request.semanticOnly &&
       loopLowering == BatchSchedule::SequentialIterations) {
     if (validated.size() > 8192 / request.factor)
       return reject("LOOP_GROUP_CODE_SIZE_EXCEEDED");
@@ -1223,268 +786,12 @@ rewriteImpl(ModuleOp module, BatchRequest request,
       return failure();
     return report;
   }
-  if (!request.cv)
-    markVvAggregations(function);
-  bool maskedBatch = false;
-  if (request.cv) {
-    report.cvLowering = "batched_matmul";
-    for (auto [id, fact] : llvm::enumerate(access.facts->accesses())) {
-      Value mask;
-      if (auto load = dyn_cast<triton::LoadOp>(access.sourceAccesses()[id]))
-        mask = load.getMask();
-      if (auto store = dyn_cast<triton::StoreOp>(access.sourceAccesses()[id]))
-        mask = store.getMask();
-      if (!mask || constantTrueMask(mask))
-        continue;
-      diagnosticOp = access.sourceAccesses()[id];
-      if (!fact.mask || !structuredMaskExpr(fact.mask, cvControlFlow)) {
-        unsigned budget = 1024;
-        if (!cvControlFlow ||
-            !structuredControlMask(mask, function, control, budget))
-          return reject("CV_UNSTRUCTURED_MEMORY_MASK");
-      }
-      if (auto load = dyn_cast<triton::LoadOp>(access.sourceAccesses()[id]);
-          load && !constantZero(load.getOther()))
-        return reject("CV_MASKED_LOAD_REQUIRES_ZERO_OTHER");
-      ++report.structuredMasks;
-    }
-    if (cvControlFlow && !fuseControlFlow) {
-      std::string fusionReason = "CV_LOOP_BATCH_MATMUL_DISABLED";
-      if (sharedCV || request.cvBatchMatmul.value_or(false)) {
-        // A failed eligibility proof must not leave partly widened regions
-        // in the lane-clone fallback. Try the complete region rewrite in a
-        // nested sandbox; internal verification errors still propagate.
-        OwningOpRef<ModuleOp> fused(module.clone());
-        BatchRewriteWorkspace fusedWorkspace;
-        auto attempt = rewriteImpl(fused.get(), request, fusedWorkspace, true);
-        if (failed(attempt))
-          return failure();
-        if (attempt->status == "REWRITTEN") {
-          ModuleOp candidate = fused.get();
-          module->setAttrs(candidate->getAttrs());
-          module.getBodyRegion().takeBody(candidate.getBodyRegion());
-          return attempt;
-        }
-        if (attempt->status != "REJECTED") {
-          module.emitError("unexpected CV fusion rewrite status: ")
-              << attempt->status;
-          return failure();
-        }
-        fusionReason = attempt->reason;
-      }
-      if (validated.size() > 8192 / request.factor)
-        return reject("CV_STATIC_LANE_CODE_SIZE_EXCEEDED");
-      // This describes independent rank-two execution, not an M/N extension
-      // or batch-MMA optimization. Existing byte-domain/noninterference and
-      // full-group launch guards are retained; no all-true mask guard is added.
-      auto guard = llvm::json::parse(report.guardJSON);
-      if (!guard || !guard->getAsObject())
-        return failure();
-      (*guard->getAsObject())["cv_control_flow_contract"] = llvm::json::Object{
-          {"version", 1},
-          {"lane_semantics", "original_program_clone"},
-          {"uniform_bounds", true},
-          {"dot_rank", 2},
-          {"for_count", static_cast<int64_t>(report.operations["scf.for"])},
-          {"if_count", static_cast<int64_t>(report.operations["scf.if"])}};
-      (*guard->getAsObject())["cv_loop_fusion_rejection"] = fusionReason;
-      report.guardJSON = llvm::formatv("{0}", *guard).str();
-      report.cvLowering = "static_uniform_control_lanes_v1";
-      report.selectedAxis = axis;
-      report.laneWidth = request.factor;
-      report.layoutJSON = serializeBatchLayouts({});
-      if (!acceptPlan(BatchStrategy::MatrixStaticLanes, logicalAxis))
-        return failure();
-      if (failed(rewriteStructuredCV(module, function, originals, axis,
-                                     request.factor)))
-        return failure();
-      if (failed(publishBatchAppliedRewrite(
-              module,
-              BatchRewriteFinalizer::matrixLanes(module, plan, originalArgCount,
-                                                 report.guardJSON),
-              report)))
-        return failure();
-      return report;
-    }
-    if (sharedCV) {
-      std::string reason;
-      if (!acceptPlan(BatchStrategy::MatrixSpatial, logicalAxis))
-        return failure();
-      if (failed(rewriteSpatialCV(module, function, axis, request.factor,
-                                  report.cvLowering, reason))) {
-        if (reason.empty())
-          return failure();
-        if (reason == "CV_SPATIAL_GRID_CONTRACT_FAILED")
-          return function.emitError(reason), failure();
-        diagnosticOp = function;
-        return reject(reason);
-      }
-      report.cvMode = "spatial_concat_v1";
-      if (cvControlFlow) {
-        report.cvLowering = report.cvLowering == "m_concat_matmul"
-                                ? "m_concat_matmul_uniform_control"
-                                : "n_concat_matmul_uniform_control";
-        auto guard = llvm::json::parse(report.guardJSON);
-        if (!guard || !guard->getAsObject())
-          return failure();
-        (*guard->getAsObject())["cv_control_flow_contract"] =
-            llvm::json::Object{
-                {"version", 1},
-                {"lane_semantics", "spatial_concatenation"},
-                {"uniform_bounds", true},
-                {"dot_rank", 2},
-                {"for_count",
-                 static_cast<int64_t>(report.operations["scf.for"])},
-                {"if_count",
-                 static_cast<int64_t>(report.operations["scf.if"])}};
-        report.guardJSON = llvm::formatv("{0}", *guard).str();
-      }
-      report.selectedAxis = axis;
-      report.laneWidth = request.factor;
-      report.layoutJSON = serializeBatchLayouts({});
-      if (failed(publishBatchAppliedRewrite(
-              module,
-              BatchRewriteFinalizer::matrixLanes(module, plan, originalArgCount,
-                                                 report.guardJSON),
-              report)))
-        return failure();
-      return report;
-    }
-    // The stock consumer has no linked int8->int32 batch-MMA implementation.
-    // Retain rank-two integer dots instead of generating a known unlowerable
-    // rank-three call. Spatial M/N above still performs a single wider dot.
-    if (integerCV) {
-      if (cvControlFlow)
-        return reject("CV_INTEGER_BATCH_MATMUL_UNAVAILABLE");
-      if (validated.size() > 8192 / request.factor)
-        return reject("CV_STATIC_LANE_CODE_SIZE_EXCEEDED");
-      auto guard = llvm::json::parse(report.guardJSON);
-      if (!guard || !guard->getAsObject())
-        return failure();
-      (*guard->getAsObject())["cv_integer_contract"] =
-          llvm::json::Object{{"version", 1},
-                             {"input_bits", 8},
-                             {"accumulator_bits", 32},
-                             {"lane_semantics", "original_program_clone"},
-                             {"dot_rank", 2}};
-      report.guardJSON = llvm::formatv("{0}", *guard).str();
-      report.cvLowering = "static_integer_lanes_v1";
-      report.selectedAxis = axis;
-      report.laneWidth = request.factor;
-      report.layoutJSON = serializeBatchLayouts({});
-      if (!acceptPlan(BatchStrategy::MatrixStaticLanes, logicalAxis))
-        return failure();
-      if (failed(rewriteStructuredCV(module, function, originals, axis,
-                                     request.factor)))
-        return failure();
-      if (failed(publishBatchAppliedRewrite(
-              module,
-              BatchRewriteFinalizer::matrixLanes(module, plan, originalArgCount,
-                                                 report.guardJSON),
-              report)))
-        return failure();
-      return report;
-    }
-    std::optional<llvm::json::Object> batchContract;
-    bool batchMatmul = request.cvBatchMatmul.value_or(false);
-    if (!request.cvBatchMatmul.has_value() && !cvControlFlow &&
-        !report.structuredMasks && llvm::none_of(validated, [&](Operation *op) {
-          return isSelectedProgramDivision(op, axis);
-        })) {
-      // Reuse the existing coordinate/footprint proof. Other shapes retain
-      // their previous lowering without a second analysis or rewrite.
-      batchContract = cvMaskContract(originals, access);
-      batchMatmul = batchContract.has_value();
-    }
-    if (batchMatmul) {
-      // The packaged rank-three consumer miscomputes loop-carried dot
-      // accumulators, even with a full reduction tile. Let the enclosing
-      // transactional attempt retain independent rank-two lane recurrences.
-      for (Operation *op : validated)
-        if (auto dot = dyn_cast<triton::DotOp>(op);
-            dot && cvControlFlow && !constantZero(dot.getC())) {
-          diagnosticOp = op;
-          return reject("CV_BATCH_CONTROL_ACCUMULATOR_NOT_VALIDATED");
-        }
-      // A group that crosses a quotient period needs a discontinuous lane
-      // address. The consumer's per-lane assembly before batch MMA is not
-      // validated for this path; retain the transactional lane fallback.
-      for (Operation *op : validated) {
-        if (!isSelectedProgramDivision(op, axis))
-          continue;
-        auto divisor = programDivisor(op);
-        if (!divisor || *divisor <= 0 || *divisor % request.factor != 0) {
-          diagnosticOp = op;
-          return reject("CV_BATCH_QUOTIENT_GROUP_CROSSES_PERIOD");
-        }
-      }
-      for (auto [id, fact] : llvm::enumerate(access.facts->accesses())) {
-        if (!rectangularBatchMask(fact.mask, axis, fact.shape.size())) {
-          diagnosticOp = access.sourceAccesses()[id];
-          return reject("CV_BATCH_MASK_RECTANGLE_NOT_PROVEN");
-        }
-      }
-      if (!batchContract)
-        batchContract = cvMaskContract(originals, access);
-      if (!batchContract)
-        return reject("CV_MASKED_DOT_COORDINATES_NOT_PROVEN");
-      auto guard = llvm::json::parse(report.guardJSON);
-      if (!guard) {
-        llvm::consumeError(guard.takeError());
-        return failure();
-      }
-      if (!guard->getAsObject())
-        return failure();
-      (*guard->getAsObject())["cv_mask_contract"] = std::move(*batchContract);
-      if (cvControlFlow)
-        (*guard->getAsObject())["cv_control_flow_contract"] =
-            llvm::json::Object{
-                {"version", 1},
-                {"lane_semantics", "independent_batch"},
-                {"uniform_bounds", true},
-                {"dot_rank", 3},
-                {"for_count",
-                 static_cast<int64_t>(report.operations["scf.for"])},
-                {"if_count",
-                 static_cast<int64_t>(report.operations["scf.if"])}};
-      report.guardJSON = llvm::formatv("{0}", *guard).str();
-      // Keep the original masked-load values and masked-store effects. There
-      // is no all-true launch proof and no mask erasure in this path.
-      report.cvLowering = cvControlFlow ? "rank3_uniform_control_batch_v1"
-                                        : "rank3_masked_batch_v1";
-      maskedBatch = true;
-    }
-    if (report.structuredMasks && !maskedBatch) {
-      if (validated.size() > 8192 / request.factor)
-        return reject("CV_STATIC_LANE_CODE_SIZE_EXCEEDED");
-      report.cvLowering = "static_masked_lanes_v1";
-      report.selectedAxis = axis;
-      report.laneWidth = request.factor;
-      report.layoutJSON = serializeBatchLayouts({});
-      if (!acceptPlan(BatchStrategy::MatrixStaticLanes, logicalAxis))
-        return failure();
-      if (failed(rewriteStructuredCV(module, function, originals, axis,
-                                     request.factor)))
-        return failure();
-      if (failed(publishBatchAppliedRewrite(
-              module,
-              BatchRewriteFinalizer::matrixLanes(module, plan, originalArgCount,
-                                                 report.guardJSON),
-              report)))
-        return failure();
-      return report;
-    }
-  }
+  markVvAggregations(function);
+  rewriter.programLoopOp = programLoopOp;
   auto proposedLayouts = planBatchLayouts(access, axis, request.factor);
-  if (request.cv) {
-    if (!acceptPlan(BatchStrategy::MatrixBatch, logicalAxis,
-                    std::move(proposedLayouts)))
-      return failure();
-  } else {
-    if (!acceptPlan(BatchStrategy::VectorLanes, scheduledAxis,
-                    std::move(proposedLayouts)))
-      return failure();
-  }
+  if (!acceptPlan(BatchStrategy::VectorLanes, scheduledAxis,
+                  std::move(proposedLayouts)))
+    return failure();
   ArrayRef<BatchLayoutPlan> layouts = plan->layouts();
   report.layoutJSON = serializeBatchLayouts(layouts);
   // Extend the existing pointwise memory-view requirement to a proved
@@ -1492,8 +799,7 @@ rewriteImpl(ModuleOp module, BatchRequest request,
   // must show no recurrence, and every independent row access must remain
   // unbridged inside that same loop. Reductions and other layouts retain
   // their established paths.
-  if (!request.cv && scheduledFact && !scheduledFact->carriesValues &&
-      plan->logicalAxis() &&
+  if (scheduledFact && !scheduledFact->carriesValues && plan->logicalAxis() &&
       plan->logicalAxis()->distribution == BatchLogicalAxis::Blocked &&
       batchLoopBoundsAreLaneUniform(*scheduledFact, axis) &&
       !report.operations.count("scf.if") &&
@@ -1534,14 +840,70 @@ rewriteImpl(ModuleOp module, BatchRequest request,
         diagnosticOp = access.sourceAccesses()[plan.accessID];
         return reject("LOOP_ACCESS_NOT_PROVEN");
       }
-  const auto &accessIDs = workspace.sourceIDsByOp();
-  auto &semanticAccesses = workspace.semanticAccesses;
-  semanticAccesses.resize(access.facts->accesses().size(), nullptr);
   report.selectedAxis = axis;
   report.laneWidth = request.factor;
-  const int64_t lanes = plan->factor();
   if (failed(addProgramGridHiddenExtentArguments(function, 3)))
     return reject("HIDDEN_ARGUMENT_CONFLICT");
+  if (failed(rewriter.emitLanes(nullptr)))
+    return rewriter.failureReport();
+  if (failed(rewriter.finish(/*checkClosure=*/true)) ||
+      failed(finalizeVvProgramLanes(module, plan, workspace, rewriter.group,
+                                    originalArgCount, request.semanticOnly,
+                                    report)))
+    return failure();
+  return report;
+}
+
+LogicalResult BatchRewriter::rewriteCV(const CVRewritePlan &cv) {
+  const auto &plan = workspace.acceptedPlan;
+  report.layoutJSON = serializeBatchLayouts(plan->layouts());
+  report.selectedAxis = plan->axis();
+  report.laneWidth = plan->factor();
+  if (failed(addProgramGridHiddenExtentArguments(function, 3)))
+    return decline(function, "HIDDEN_ARGUMENT_CONFLICT");
+  if (cv.spatial) {
+    IRMapping mapped;
+    if (failed(rewriteSpatialCV(function, originals, *cv.spatial, mapped)))
+      return failure();
+    recordEffects(mapped);
+  } else if (plan->strategy() == BatchStrategy::MatrixStaticLanes) {
+    if (failed(clonePrograms()))
+      return failure();
+  } else if (failed(emitLanes(cv.batch ? &*cv.batch : nullptr))) {
+    return failure();
+  }
+  if (failed(finish(plan->strategy() == BatchStrategy::MatrixBatch)))
+    return failure();
+
+  // The marker is owned by the compiler and must follow the strict attribute
+  // check. Source IR cannot use it to opt into a different consumer.
+  if (cv.batch)
+    module.walk([&](triton::DotOp dot) {
+      dot->setAttr("tt.cv_batch_full_mkn", UnitAttr::get(module.getContext()));
+    });
+  // CV always uses the original semantic memory view.
+  auto layouts = initialBatchLayoutResults(plan->layouts());
+  if (plan->strategy() == BatchStrategy::MatrixBatch)
+    report.layoutJSON = serializeBatchLayoutResults(plan->layouts(), layouts);
+  return publishBatchAppliedRewrite(
+      module,
+      BatchRewriteFinalizer::matrixLanes(module, plan, originalArgCount,
+                                         report.guardJSON, effects,
+                                         std::move(layouts)),
+      report);
+}
+
+LogicalResult BatchRewriter::emitLanes(const CVBatchPlan *cvBatch) {
+  auto &block = function.getBody().front();
+  const auto &plan = workspace.acceptedPlan;
+  int axis = plan->axis();
+  const auto &control = workspace;
+  Operation *diagnosticOp = function;
+  IRMapping matrixRegions;
+  const auto &accessIDs = workspace.sourceIDsByOp();
+  auto &semanticAccesses = workspace.semanticAccesses;
+  semanticAccesses.resize(workspace.facts->accesses().size(), nullptr);
+  const int64_t lanes = plan->factor();
 
   IRRewriter rewriter(module.getContext());
   rewriter.setInsertionPointToStart(&block);
@@ -1565,7 +927,7 @@ rewriteImpl(ModuleOp module, BatchRequest request,
     }
   if (!pidSource)
     return module.emitError("missing validated batch program axis"), failure();
-  Value group = rewriter.clone(*pidSource)->getResult(0);
+  group = rewriter.clone(*pidSource)->getResult(0);
   // First original program ID covered by the folded group. Program-axis
   // loop bounds substitute this shared scalar for pid; the layout bridge
   // reconstructs the lane-specific program terms.
@@ -1654,6 +1016,22 @@ rewriteImpl(ModuleOp module, BatchRequest request,
     cache[maskType] = mask;
     return mask;
   };
+  auto liftAccess = [&](Value sourcePtr, Value sourceMask,
+                        RankedTensorType type) {
+    Value ptr =
+        lift(sourcePtr, RankedTensorType::get(type.getShape(),
+                                              scalar(sourcePtr.getType())));
+    // CV groups are complete. Only VV needs a separate live-lane mask.
+    Value mask = request.cv ? Value{} : liveFor(type);
+    if (sourceMask) {
+      auto maskType =
+          RankedTensorType::get(type.getShape(), rewriter.getI1Type());
+      Value original = lift(sourceMask, maskType);
+      mask =
+          mask ? rewriter.create<arith::AndIOp>(loc, mask, original) : original;
+    }
+    return std::make_pair(ptr, mask);
+  };
   bool invalidBinding = false;
   auto bindingError = [&](llvm::StringRef why) -> LogicalResult {
     invalidBinding = true;
@@ -1667,15 +1045,15 @@ rewriteImpl(ModuleOp module, BatchRequest request,
     return generated;
   };
   auto rejectRewrite = [&](llvm::StringRef reason) -> LogicalResult {
-    setBatchDiagnostic(report, diagnosticOp, reason);
-    return failure();
+    return decline(diagnosticOp, reason);
   };
-  std::function<LogicalResult(Block &, Block *, TypeRange)> rewriteBody;
-  rewriteBody = [&](Block &source, Block *target,
-                    TypeRange yieldTypes) -> LogicalResult {
+  std::function<LogicalResult(Block &, Block *)> rewriteBody;
+  rewriteBody = [&](Block &source, Block *target) -> LogicalResult {
+    if (request.cv)
+      matrixRegions.map(&source, target ? target : &source);
     SmallVector<Operation *> sourceOps;
     if (!target)
-      sourceOps = originals;
+      llvm::append_range(sourceOps, originals);
     else
       for (Operation &original : source)
         sourceOps.push_back(&original);
@@ -1702,19 +1080,15 @@ rewriteImpl(ModuleOp module, BatchRequest request,
       for (Value operand : op->getOperands())
         if (!workspace.lookupGenerated(operand))
           return bindingError("VALUE_MAPPING_MISSING");
-      if (isa<scf::YieldOp>(op)) {
-        if (op->getNumOperands() != yieldTypes.size())
-          return rejectRewrite("REGION_YIELD_TYPE_MISMATCH");
-        SmallVector<Value> yielded;
-        for (auto [old, type] : llvm::zip(op->getOperands(), yieldTypes)) {
-          Value value = workspace.lookupGenerated(old);
+      if (auto yield = dyn_cast<scf::YieldOp>(op)) {
+        auto bind = [&](OpOperand &use, Type type) -> Value {
+          Value value = workspace.lookupGenerated(use.get());
           if (value.getType() != type && isa<RankedTensorType>(type))
-            value = lift(old, cast<RankedTensorType>(type));
-          if (value.getType() != type)
-            return rejectRewrite("REGION_YIELD_TYPE_MISMATCH");
-          yielded.push_back(value);
-        }
-        rewriter.create<scf::YieldOp>(loc, yielded);
+            value = lift(use.get(), cast<RankedTensorType>(type));
+          return value;
+        };
+        if (failed(rewriteBatchYield(rewriter, yield, bind)))
+          return rejectRewrite("REGION_YIELD_TYPE_MISMATCH");
         continue;
       }
       if (isa<scf::IfOp, scf::ForOp>(op)) {
@@ -1725,22 +1099,10 @@ rewriteImpl(ModuleOp module, BatchRequest request,
                                     : result.getType());
         Operation *replacement = nullptr;
         if (auto branch = dyn_cast<scf::IfOp>(op)) {
-          auto created = rewriter.create<scf::IfOp>(
-              loc, resultTypes,
+          replacement = rewriteBatchIf(
+              rewriter, branch, resultTypes,
               workspace.lookupGenerated(branch.getCondition()),
-              !branch.getElseRegion().empty());
-          created->setAttrs(op->getAttrs());
-          for (auto [from, to] :
-               llvm::zip(op->getRegions(), created->getRegions())) {
-            if (from.empty())
-              continue;
-            Block &destination = to.front();
-            while (!destination.empty())
-              rewriter.eraseOp(&destination.back());
-            if (failed(rewriteBody(from.front(), &destination, resultTypes)))
-              return failure();
-          }
-          replacement = created;
+              [&](Block &from, Block &to) { return rewriteBody(from, &to); });
         } else {
           auto loop = cast<scf::ForOp>(op);
           // Do not reuse the ordinary value map for these bounds: pid becomes a
@@ -1773,102 +1135,82 @@ rewriteImpl(ModuleOp module, BatchRequest request,
                            : isa<RankedTensorType>(type)
                                ? lift(value, cast<RankedTensorType>(type))
                                : workspace.lookupGenerated(value));
-          // A backend loop-invariant-yield fold can replace a tensor result
-          // even on a zero-trip loop. Express the original zero-trip result
-          // explicitly, while leaving the positive iteration sequence intact.
-          scf::IfOp gate;
-          if (!cvControlFlow || cvLoopNeedsZeroTripGuard(loop)) {
-            Value nonempty = rewriter.create<arith::CmpIOp>(
-                loc, arith::CmpIPredicate::slt, lower, upper);
-            gate = rewriter.create<scf::IfOp>(loc, resultTypes, nonempty, true);
-            for (Region &region : gate->getRegions())
-              while (!region.front().empty())
-                rewriter.eraseOp(&region.front().back());
-            rewriter.setInsertionPointToEnd(&gate.getThenRegion().front());
-          }
-          auto created =
-              rewriter.create<scf::ForOp>(loc, lower, upper, stride, init);
-          created->setAttrs(op->getAttrs());
-          while (!created.getBody()->empty())
-            rewriter.eraseOp(&created.getBody()->back());
-          if (loop == programLoopOp) {
-            // Lane u processes row iv + u*R, where R is the row spacing between
-            // original programs.
-            //
-            // Do not use axis.chunk: it is always 1 for blocked distribution,
-            // not the row spacing. Gate 1 proved lower = p*R for both
-            // distributions, so obtain R as lower(p=1) - lower(p=0) without
-            // adding a fact field.
-            OpBuilder::InsertionGuard guard(rewriter);
-            // Compute row spacing once, outside the loop.
-            rewriter.setInsertionPoint(created);
-            auto at = [&](int64_t p) {
-              auto bounds = retileBatchLoopBounds(
-                  rewriter, loop, *plan->logicalAxis(), pidSource->getResult(0),
-                  constant(i32, p), requiredRemap);
-              return bounds.hasValue() ? std::move(bounds).takeValue()[0]
-                                       : Value{};
-            };
-            Value atZero = at(0), atOne = at(1);
-            if (invalidBinding)
-              return bindingError("VALUE_MAPPING_MISSING");
-            if (!atZero || !atOne)
-              return rejectRewrite("LOOP_RETILING_FAILED");
-            Value rows = rewriter.create<arith::SubIOp>(loc, atOne, atZero);
-            rewriter.setInsertionPointToStart(created.getBody());
-            // The induction variable may be i64 after
-            // tl.program_id(0).cast(tl.int64), while tt.make_range produces i32
-            // lane IDs. Match their widths before forming iv + u*R, or the
-            // rewritten IR will fail verification.
-            Type rowType = created.getInductionVar().getType();
-            auto rowInt = dyn_cast<IntegerType>(rowType);
-            if (!rowInt || rowInt.getWidth() < 32)
-              return rejectRewrite("LOOP_RETILING_FAILED");
-            auto rowVec = RankedTensorType::get({lanes}, rowType);
-            Value laneIndex =
-                rowInt.getWidth() == 32
-                    ? lane
-                    : rewriter.create<arith::ExtSIOp>(loc, rowVec, lane)
-                          .getResult();
-            Value laneRows = rewriter.create<arith::MulIOp>(
-                loc, laneIndex,
-                rewriter.create<triton::SplatOp>(loc, rowVec, rows));
-            Value base = rewriter.create<triton::SplatOp>(
-                loc, rowVec, created.getInductionVar());
-            workspace.bindGenerated(
-                loop.getInductionVar(),
-                rewriter.create<arith::AddIOp>(loc, base, laneRows), true);
-          } else
-            workspace.bindGenerated(loop.getInductionVar(),
-                                    created.getInductionVar(), false);
-          for (auto [from, to, initial, yielded] :
-               llvm::zip(loop.getRegionIterArgs(), created.getRegionIterArgs(),
-                         loop.getInitArgs(), loop.getYieldedValues())) {
-            Value mapped = to;
-            if (cvControlFlow && maskedBatch &&
-                isa<triton::PointerType>(scalar(from.getType()))) {
-              Value base = workspace.lookupGenerated(initial);
-              if (base.getType() != to.getType())
-                base = lift(initial, cast<RankedTensorType>(to.getType()));
-              if (Value affine = rebuildCVPointerRecurrence(from, base, yielded,
-                                                            created, rewriter))
-                mapped = affine;
+          auto rewriteLoop = [&](scf::ForOp created) -> LogicalResult {
+            if (loop == programLoopOp) {
+              // Lane u processes row iv + u*R, where R is the row spacing
+              // between original programs.
+              //
+              // Do not use axis.chunk: it is always 1 for blocked distribution,
+              // not the row spacing. Gate 1 proved lower = p*R for both
+              // distributions, so obtain R as lower(p=1) - lower(p=0) without
+              // adding a fact field.
+              OpBuilder::InsertionGuard guard(rewriter);
+              // Compute row spacing once, outside the loop.
+              rewriter.setInsertionPoint(created);
+              auto at = [&](int64_t p) {
+                auto bounds = retileBatchLoopBounds(
+                    rewriter, loop, *plan->logicalAxis(),
+                    pidSource->getResult(0), constant(i32, p), requiredRemap);
+                return bounds.hasValue() ? std::move(bounds).takeValue()[0]
+                                         : Value{};
+              };
+              Value atZero = at(0), atOne = at(1);
+              if (invalidBinding)
+                return bindingError("VALUE_MAPPING_MISSING");
+              if (!atZero || !atOne)
+                return rejectRewrite("LOOP_RETILING_FAILED");
+              Value rows = rewriter.create<arith::SubIOp>(loc, atOne, atZero);
+              rewriter.setInsertionPointToStart(created.getBody());
+              // The induction variable may be i64 after
+              // tl.program_id(0).cast(tl.int64), while tt.make_range produces
+              // i32 lane IDs. Match their widths before forming iv + u*R, or
+              // the rewritten IR will fail verification.
+              Type rowType = created.getInductionVar().getType();
+              auto rowInt = dyn_cast<IntegerType>(rowType);
+              if (!rowInt || rowInt.getWidth() < 32)
+                return rejectRewrite("LOOP_RETILING_FAILED");
+              auto rowVec = RankedTensorType::get({lanes}, rowType);
+              Value laneIndex =
+                  rowInt.getWidth() == 32
+                      ? lane
+                      : rewriter.create<arith::ExtSIOp>(loc, rowVec, lane)
+                            .getResult();
+              Value laneRows = rewriter.create<arith::MulIOp>(
+                  loc, laneIndex,
+                  rewriter.create<triton::SplatOp>(loc, rowVec, rows));
+              Value base = rewriter.create<triton::SplatOp>(
+                  loc, rowVec, created.getInductionVar());
+              workspace.bindGenerated(
+                  loop.getInductionVar(),
+                  rewriter.create<arith::AddIOp>(loc, base, laneRows), true);
+            } else
+              workspace.bindGenerated(loop.getInductionVar(),
+                                      created.getInductionVar(), false);
+            for (auto [from, to, initial, yielded] : llvm::zip(
+                     loop.getRegionIterArgs(), created.getRegionIterArgs(),
+                     loop.getInitArgs(), loop.getYieldedValues())) {
+              Value mapped = to;
+              if (cvBatch) {
+                auto delta = cvBatch->pointerDeltas.find(from);
+                if (delta != cvBatch->pointerDeltas.end()) {
+                  Value base = workspace.lookupGenerated(initial);
+                  if (base.getType() != to.getType())
+                    base = lift(initial, cast<RankedTensorType>(to.getType()));
+                  if (Value affine = rebuildCVPointerRecurrence(
+                          yielded.getLoc(), base, delta->second, created,
+                          rewriter))
+                    mapped = affine;
+                }
+              }
+              workspace.bindGenerated(from, mapped, control.isVarying(from));
             }
-            workspace.bindGenerated(from, mapped, control.isVarying(from));
-          }
-          if (failed(
-                  rewriteBody(*loop.getBody(), created.getBody(), resultTypes)))
-            return failure();
-          if (gate) {
-            rewriter.setInsertionPointToEnd(&gate.getThenRegion().front());
-            rewriter.create<scf::YieldOp>(op->getLoc(), created.getResults());
-            rewriter.setInsertionPointToEnd(&gate.getElseRegion().front());
-            rewriter.create<scf::YieldOp>(op->getLoc(), init);
-            replacement = gate;
-          } else {
-            replacement = created;
-          }
+            return rewriteBody(*loop.getBody(), created.getBody());
+          };
+          replacement = rewriteBatchFor(rewriter, loop, lower, upper, stride,
+                                        init, request.cv, rewriteLoop);
         }
+        if (!replacement)
+          return failure();
         for (auto [old, result] :
              llvm::zip(op->getResults(), replacement->getResults()))
           workspace.bindGenerated(old, result, control.isVarying(old));
@@ -1897,14 +1239,13 @@ rewriteImpl(ModuleOp module, BatchRequest request,
       if (isa<triton::StoreOp>(op) && !var)
         return rejectRewrite("UNIFORM_STORE");
       Operation *replacement = nullptr;
-      if (maskedBatch && isSelectedProgramDivision(op, axis)) {
+      if (int64_t divisor = cvBatch ? cvBatch->divisors.lookup(op) : 0) {
         // p = g*F + u, 0 <= u < F, H > 0 and F divides H. Therefore
         // floor(p/H) = floor(g*F/H), p%H = (g*F)%H + u. The full-group
         // grid contract bounds p by INT32_MAX, so signed arithmetic cannot
         // wrap. Keep the quotient scalar and the remainder unit-strided;
         // tensor div/rem would hide that stride and force per-lane DMA loops.
         // Original byte-domain/mask proofs remain in original coordinates.
-        int64_t divisor = *programDivisor(op);
         Value period = constant(i32, divisor);
         if (isa<arith::DivSIOp>(op)) {
           Value quotient = rewriter.create<arith::DivSIOp>(loc, folded, period);
@@ -2010,64 +1351,22 @@ rewriteImpl(ModuleOp module, BatchRequest request,
         replacement = rewriter.create(state);
       } else if (auto load = dyn_cast<triton::LoadOp>(op)) {
         auto type = liftedType(load.getType());
-        Value ptr = lift(load.getPtr(),
-                         RankedTensorType::get(
-                             type.getShape(), scalar(load.getPtr().getType())));
-        // The packaged backend miscompiles a per-lane transpose assembled by
-        // insert_slice before batch MMA. Materialize the entire contiguous
-        // batch first, then transpose the last two tensor axes once. This is
-        // an exact permutation of the original addresses, independent of F.
-        bool normalizeTranspose = false;
-        if (maskedBatch && type.getRank() == 3) {
+        if (cvBatch && type.getRank() == 3) {
           auto id = accessIDs.find(op);
           if (id == accessIDs.end())
             return rejectRewrite("CV_BATCH_LOAD_ACCESS_MISSING");
-          unsigned budget = 4096;
-          auto stride = coordinateStride(
-              access.facts->accesses()[id->second].byteOffset, 0, budget);
-          normalizeTranspose =
-              stride &&
-              *stride == static_cast<int64_t>(
-                             access.facts->accesses()[id->second].bytes);
-        }
-        if (normalizeTranspose) {
-          if (load.getIsVolatile())
-            return rejectRewrite("CV_BATCH_VOLATILE_TRANSPOSE_NOT_VALIDATED");
-          SmallVector<int32_t> order{0, 2, 1};
-          unsigned budget = 4096;
-          Value reordered = permuteAddress(ptr, order, rewriter, budget);
-          if (!reordered)
-            return rejectRewrite("CV_BATCH_LOAD_LAYOUT_NOT_PROVEN");
-          Value mask, other;
-          if (load.getMask()) {
-            auto maskType =
-                RankedTensorType::get(type.getShape(), rewriter.getI1Type());
-            mask = permuteAddress(lift(load.getMask(), maskType), order,
-                                  rewriter, budget);
-            if (load.getOther())
-              other = permuteAddress(lift(load.getOther(), type), order,
-                                     rewriter, budget);
-            if (!mask || (load.getOther() && !other))
-              return rejectRewrite("CV_BATCH_MASK_LAYOUT_NOT_PROVEN");
+          if (cvBatch->loadsToTranspose.contains(op)) {
+            auto transposed =
+                rewriteTransposedCVLoad(load, type, lift, rewriter);
+            if (!transposed.hasValue())
+              return rejectRewrite(transposed.diagnostic().reason);
+            auto [accessOp, value] = std::move(transposed).takeValue();
+            workspace.bindGenerated(load.getResult(), value, true);
+            semanticAccesses[id->second] = accessOp;
+            continue;
           }
-          auto loaded = rewriter.create<triton::LoadOp>(
-              loc, reordered, mask, other, load.getBoundaryCheck(),
-              load.getPadding(), load.getCache(), load.getEvict(), false);
-          replacement = rewriter.create<triton::TransOp>(
-              loc, type, loaded, rewriter.getDenseI32ArrayAttr(order));
-          workspace.bindGenerated(load.getResult(), replacement->getResult(0),
-                                  true);
-          semanticAccesses[accessIDs.lookup(op)] = loaded;
-          continue;
         }
-        Value mask = request.cv ? Value{} : liveFor(type);
-        if (load.getMask()) {
-          Value original =
-              lift(load.getMask(), RankedTensorType::get(type.getShape(),
-                                                         rewriter.getI1Type()));
-          mask = mask ? rewriter.create<arith::AndIOp>(loc, mask, original)
-                      : original;
-        }
+        auto [ptr, mask] = liftAccess(load.getPtr(), load.getMask(), type);
         Value other =
             load.getOther()
                 ? lift(load.getOther(), type)
@@ -2083,18 +1382,7 @@ rewriteImpl(ModuleOp module, BatchRequest request,
           replacement->setAttr("was_bool_to_int8", marker);
       } else if (auto store = dyn_cast<triton::StoreOp>(op)) {
         auto type = liftedType(store.getValue().getType());
-        Value ptr =
-            lift(store.getPtr(),
-                 RankedTensorType::get(type.getShape(),
-                                       scalar(store.getPtr().getType())));
-        Value mask = request.cv ? Value{} : liveFor(type);
-        if (store.getMask()) {
-          Value original = lift(
-              store.getMask(),
-              RankedTensorType::get(type.getShape(), rewriter.getI1Type()));
-          mask = mask ? rewriter.create<arith::AndIOp>(loc, mask, original)
-                      : original;
-        }
+        auto [ptr, mask] = liftAccess(store.getPtr(), store.getMask(), type);
         replacement = rewriter.create<triton::StoreOp>(
             loc, ptr, lift(store.getValue(), type), mask,
             store.getBoundaryCheck(), store.getCache(), store.getEvict());
@@ -2137,26 +1425,64 @@ rewriteImpl(ModuleOp module, BatchRequest request,
     }
     return success();
   };
-  if (failed(rewriteBody(block, nullptr, {}))) {
+  if (failed(rewriteBody(block, nullptr))) {
     if (invalidBinding)
-      return failure();
-    return report;
+      refusal.reset();
+    return failure();
+  }
+  if (request.cv) {
+    for (auto [source, target] :
+         llvm::zip_equal(workspace.sourceAccesses(), semanticAccesses))
+      effects.push_back(
+          {target, matrixRegions.lookupOrNull(source->getBlock())});
+    semanticAccesses.clear();
+    return success();
   }
   // Verify effect correspondence while the original operations still exist.
   // Sharing changes dynamic multiplicity only under its emitted proof; every
   // source effect still owns exactly one generated operation at this stage.
-  for (auto [id, fact] : llvm::enumerate(access.facts->accesses())) {
+  for (auto [id, fact] : llvm::enumerate(workspace.facts->accesses())) {
     Operation *generated = semanticAccesses[id];
     if (!generated ||
-        generated->getName() != access.sourceAccesses()[id]->getName())
+        generated->getName() != workspace.sourceAccesses()[id]->getName())
       return module.emitError("missing or invalid planned memory effect"),
              failure();
     if (auto load = dyn_cast<triton::LoadOp>(generated)) {
-      auto source = cast<triton::LoadOp>(access.sourceAccesses()[id]);
+      auto source = cast<triton::LoadOp>(workspace.sourceAccesses()[id]);
       if (load.getCache() != source.getCache() ||
           load.getEvict() != source.getEvict() ||
           load.getIsVolatile() != source.getIsVolatile())
         return module.emitError("planned load policy changed"), failure();
+    }
+  }
+  return success();
+}
+
+LogicalResult BatchRewriter::finish(bool checkClosure) {
+  const auto &plan = workspace.acceptedPlan;
+  IRRewriter rewriter(module.getContext());
+  if (request.cv) {
+    Block &entry = function.getBody().front();
+    llvm::DenseSet<Operation *> source(originals.begin(), originals.end());
+    auto referencesSource = [&](Operation *user) {
+      return !source.contains(entry.findAncestorOpInBlock(*user));
+    };
+    // A missed remap can also leak a region argument or a nested result.
+    // Inspect uses while every source definition is still live.
+    for (Operation *root : originals) {
+      auto escaped = root->walk([&](Operation *op) {
+        if (llvm::any_of(op->getUsers(), referencesSource))
+          return WalkResult::interrupt();
+        for (Region &region : op->getRegions())
+          for (Block &body : region)
+            for (Value arg : body.getArguments())
+              if (llvm::any_of(arg.getUsers(), referencesSource))
+                return WalkResult::interrupt();
+        return WalkResult::advance();
+      });
+      if (escaped.wasInterrupted())
+        return root->emitError("generated CV code references the original IR"),
+               failure();
     }
   }
   // All layout facts are owned expressions. Drop original operation handles
@@ -2180,6 +1506,8 @@ rewriteImpl(ModuleOp module, BatchRequest request,
                   rewriter.getStringAttr("block_batching"));
   function->setAttr("hacc.block_mapping_owner",
                     rewriter.getStringAttr("block_batching"));
+  if (!checkClosure)
+    return success();
   if (failed(verify(module)))
     return module.emitError("block batching generated invalid TTIR"), failure();
   auto closure = module.walk([&](Operation *op) {
@@ -2194,39 +1522,7 @@ rewriteImpl(ModuleOp module, BatchRequest request,
   });
   if (closure.wasInterrupted())
     return failure();
-  // This is a compiler-owned lowering contract, not an accepted source
-  // attribute. Attach it only after the generated operation closure has been
-  // checked; adding it earlier makes the strict dot attribute policy reject
-  // our own rewritten candidate. Input IR cannot use the marker to bypass
-  // that policy.
-  if (maskedBatch)
-    module.walk([&](triton::DotOp dot) {
-      dot->setAttr("tt.cv_batch_full_mkn", rewriter.getUnitAttr());
-    });
-  if (!request.cv) {
-    if (failed(finalizeVvProgramLanes(module, plan, workspace, group,
-                                      originalArgCount, request.semanticOnly,
-                                      report)))
-      return failure();
-    return report;
-  }
-  auto layoutResults = initialBatchLayoutResults(layouts);
-  if (!request.semanticOnly &&
-      failed(BatchMemoryRewriter::rewriteViews(
-          module, access, layouts, layoutResults, semanticAccesses, group,
-          originalArgCount, axis, request.factor)))
-    return failure();
-  semanticAccesses.clear();
-  report.layoutJSON = serializeBatchLayoutResults(layouts, layoutResults);
-  report.status = "REWRITTEN";
-  if (failed(publishBatchAppliedRewrite(
-          module,
-          BatchRewriteFinalizer::matrixLanes(module, plan, originalArgCount,
-                                             report.guardJSON,
-                                             std::move(layoutResults)),
-          report)))
-    return failure();
-  return report;
+  return success();
 }
 namespace {
 // Both entry points rewrite a private sandbox; they differ only in whether
@@ -2236,6 +1532,34 @@ rewriteInSandbox(ModuleOp module, BatchRequest request, bool commit) {
   OwningOpRef<ModuleOp> sandbox(module.clone());
   BatchRewriteWorkspace workspace;
   auto result = rewriteImpl(sandbox.get(), request, workspace);
+  if (request.cv && succeeded(result) && result->status == "REJECTED") {
+    // A rejected pointer recurrence may be an exactly normalizable K loop.
+    // A recoverable *emission* refusal can still use the original per-program
+    // control flow. Internal errors never enter either retry.
+    bool normalizeK = result->reason == "UNKNOWN_POINTER_ROOT";
+    bool cloneLanes = workspace.acceptedPlan &&
+                      workspace.acceptedPlan->strategy() !=
+                          BatchStrategy::MatrixStaticLanes &&
+                      (result->operations.count("scf.for") ||
+                       result->operations.count("scf.if"));
+    if (normalizeK || cloneLanes) {
+      OwningOpRef<ModuleOp> fresh(module.clone());
+      if (normalizeK && !normalizeCVKLoops(*fresh))
+        return result;
+      BatchRewriteWorkspace next;
+      CVRetry retry{normalizeK ? BatchStrategy::MatrixSpatial
+                               : BatchStrategy::MatrixStaticLanes,
+                    result->reason};
+      auto attempt = rewriteImpl(*fresh, request, next, retry);
+      if (failed(attempt))
+        return failure();
+      // A failed normalization retains the original eligibility diagnostic.
+      if (!normalizeK || attempt->status == "REWRITTEN") {
+        sandbox = std::move(fresh);
+        result = std::move(attempt);
+      }
+    }
+  }
   if (!request.cv && succeeded(result) && result->status != "REWRITTEN" &&
       workspace.pendingGuardAxis) {
     const auto &plan = workspace.acceptedPlan;

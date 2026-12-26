@@ -140,6 +140,17 @@ def assign_npu():
 # Native IR builders
 
 
+def cv_ir(name):
+    path = Path(__file__).parents[1] / 'Conversion/General/BlockBatching/cv.mlir'
+    return path.read_text().split(f'//--- cv-{name}.mlir\n')[1].split('//---')[0]
+
+
+def ops_by_name(module):
+    ops = {}
+    module.walk(lambda op: ops.setdefault(op.get_name(), []).append(op))
+    return ops
+
+
 def parse(tmp_path, text):
     from triton._C.libtriton import ascend, ir
     context = ir.context()

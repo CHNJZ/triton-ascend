@@ -1,9 +1,11 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #include "TritonToGraph/BlockBatching/ControlFlowModels.h"
 #include "TritonToGraph/BlockBatching/BatchAnalyzer.h"
+#include "TritonToGraph/BlockBatching/CVMemory.h"
 #include "TritonToGraph/BlockBatching/ReductionModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "llvm/ADT/STLExtras.h"
 namespace mlir::triton::cfg {
 namespace {
@@ -156,7 +158,93 @@ LogicalResult BatchAnalyzer::analyzeVariation(
   return success(block(block, function.getBody().front(), 0));
 }
 
-bool cvLoopNeedsZeroTripGuard(scf::ForOp loop) {
+std::optional<unsigned> cvAccumulatorSlot(triton::DotOp dot) {
+  auto arg = dyn_cast<BlockArgument>(dot.getC());
+  if (!arg || !arg.getArgNumber() || arg.getOwner() != dot->getBlock())
+    return std::nullopt;
+  auto loop = dyn_cast<scf::ForOp>(dot->getParentOp());
+  unsigned index = arg.getArgNumber() - 1;
+  if (!loop || loop.getYieldedValues()[index] != dot.getResult())
+    return std::nullopt;
+  return index;
+}
+
+// Recognize only K-tile loops with a direct accumulator and a loop-carried
+// input pointer. A single step advances every pointer once, not step times.
+// No use of the original IV may observe a wrapped value, including the
+// increment after the last iteration (scf.for's no-overflow precondition).
+static std::optional<int64_t> cvKTripCount(scf::ForOp loop) {
+  auto type = dyn_cast<IntegerType>(loop.getInductionVar().getType());
+  if (!type || (type.getWidth() != 32 && type.getWidth() != 64) ||
+      loop.getUnsignedCmp() || !isa<triton::FuncOp>(loop->getParentOp()))
+    return std::nullopt;
+  auto lower = loop.getLowerBound().getDefiningOp<arith::ConstantIntOp>();
+  auto upper = loop.getUpperBound().getDefiningOp<arith::ConstantIntOp>();
+  auto step = loop.getStep().getDefiningOp<arith::ConstantIntOp>();
+  if (!lower || !upper || !step || lower.value() != 0 || upper.value() < 0 ||
+      step.value() <= 1)
+    return std::nullopt;
+  int64_t k = upper.value(), tile = step.value();
+  int64_t trips = k / tile + (k % tile != 0);
+  if (trips > APInt::getSignedMaxValue(type.getWidth()).getSExtValue() / tile)
+    return std::nullopt;
+
+  bool advances = false;
+  for (auto [index, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
+    if (!isa<triton::PointerType>(getElementTypeOrSelf(arg.getType())))
+      continue;
+    auto recurrence = matchCVPointerRecurrence(loop, index);
+    if (!recurrence)
+      return std::nullopt;
+    advances |=
+        recurrence->second && llvm::any_of(arg.getUsers(), [](Operation *op) {
+          return isa<triton::LoadOp>(op);
+        });
+  }
+  if (!advances)
+    return std::nullopt;
+  bool accumulates = false;
+  for (auto dot : loop.getBody()->getOps<triton::DotOp>()) {
+    auto a = dyn_cast<RankedTensorType>(dot.getA().getType());
+    auto b = dyn_cast<RankedTensorType>(dot.getB().getType());
+    if (!a || !b || a.getRank() != 2 || b.getRank() != 2 ||
+        a.getDimSize(1) != tile || b.getDimSize(0) != tile ||
+        !cvAccumulatorSlot(dot))
+      return std::nullopt;
+    accumulates = true;
+  }
+  return accumulates ? std::optional<int64_t>(trips) : std::nullopt;
+}
+
+bool normalizeCVKLoops(ModuleOp module) {
+  bool changed = false;
+  IRRewriter rw(module.getContext());
+  module.walk([&](scf::ForOp loop) {
+    auto trips = cvKTripCount(loop);
+    if (!trips)
+      return;
+    Value iv = loop.getInductionVar(), step = loop.getStep();
+    Location loc = loop.getLoc();
+    rw.setInsertionPoint(loop);
+    auto width = iv.getType().getIntOrFloatBitWidth();
+    Value end = rw.create<arith::ConstantIntOp>(loc, *trips, width);
+    Value one = rw.create<arith::ConstantIntOp>(loc, 1, width);
+    loop.getUpperBoundMutable().assign(end);
+    loop.getStepMutable().assign(one);
+    if (!iv.use_empty()) {
+      rw.setInsertionPointToStart(loop.getBody());
+      auto k = rw.create<arith::MulIOp>(loc, iv, step);
+      rw.replaceAllUsesExcept(iv, k.getResult(), k);
+    }
+    changed = true;
+  });
+  return changed;
+}
+
+// A true dot-accumulator/pointer recurrence keeps its original scf.for
+// zero-trip semantics. Retain the consumer workaround for invariant or
+// unclassified yielded tensors rather than wrapping every CV loop in an if.
+static bool cvLoopNeedsZeroTripGuard(scf::ForOp loop) {
   auto recurrent = [&](auto &&self, Value value, Value iterArg,
                        unsigned depth) -> bool {
     if (value == iterArg)
@@ -187,5 +275,79 @@ bool cvLoopNeedsZeroTripGuard(scf::ForOp loop) {
       return true;
   }
   return false;
+}
+
+LogicalResult
+rewriteBatchYield(IRRewriter &rw, scf::YieldOp source,
+                  llvm::function_ref<Value(OpOperand &, Type)> bind) {
+  auto types = rw.getInsertionBlock()->getParentOp()->getResultTypes();
+  if (source.getNumOperands() != types.size())
+    return failure();
+  SmallVector<Value> slots;
+  for (auto [use, type] : llvm::zip_equal(source->getOpOperands(), types)) {
+    Value value = bind(use, type);
+    if (!value || value.getType() != type)
+      return failure();
+    slots.push_back(value);
+  }
+  rw.create<scf::YieldOp>(source.getLoc(), slots);
+  return success();
+}
+
+// SCF inserts an empty yield for regions without results. The body callback
+// will emit the mapped source terminator, even if it has no operands.
+static void eraseImplicitYield(IRRewriter &rw, Block &body) {
+  if (!body.empty())
+    rw.eraseOp(&body.back());
+}
+
+Operation *rewriteBatchIf(
+    IRRewriter &rw, scf::IfOp source, TypeRange types, Value condition,
+    llvm::function_ref<LogicalResult(Block &, Block &)> rewriteRegion) {
+  OpBuilder::InsertionGuard guard(rw);
+  auto branch = rw.create<scf::IfOp>(source.getLoc(), types, condition,
+                                     !source.getElseRegion().empty());
+  branch->setAttrs(source->getAttrs());
+  for (auto [from, to] :
+       llvm::zip(source->getRegions(), branch->getRegions())) {
+    if (from.empty())
+      continue;
+    eraseImplicitYield(rw, to.front());
+    if (failed(rewriteRegion(from.front(), to.front())))
+      return nullptr;
+  }
+  return branch.getOperation();
+}
+
+Operation *
+rewriteBatchFor(IRRewriter &rw, scf::ForOp source, Value lower, Value upper,
+                Value step, ValueRange init, bool cv,
+                llvm::function_ref<LogicalResult(scf::ForOp)> rewriteBody) {
+  OpBuilder::InsertionGuard guard(rw);
+  Location loc = source.getLoc();
+  scf::IfOp gate;
+  // A backend invariant-yield fold can discard the initial value on empty
+  // loops. Only wrap loops that need it: moving a CV accumulator through an
+  // extra if can force an L0C-to-UB transfer.
+  if (!cv || cvLoopNeedsZeroTripGuard(source)) {
+    Value nonempty =
+        rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, lower, upper);
+    gate = rw.create<scf::IfOp>(loc, TypeRange(init), nonempty, true);
+    for (Region &region : gate->getRegions())
+      eraseImplicitYield(rw, region.front());
+    rw.setInsertionPointToEnd(&gate.getThenRegion().front());
+  }
+  auto loop = rw.create<scf::ForOp>(loc, lower, upper, step, init);
+  loop->setAttrs(source->getAttrs());
+  eraseImplicitYield(rw, *loop.getBody());
+  if (failed(rewriteBody(loop)))
+    return nullptr;
+  if (!gate)
+    return loop.getOperation();
+  rw.setInsertionPointToEnd(&gate.getThenRegion().front());
+  rw.create<scf::YieldOp>(loc, loop.getResults());
+  rw.setInsertionPointToEnd(&gate.getElseRegion().front());
+  rw.create<scf::YieldOp>(loc, init);
+  return gate.getOperation();
 }
 } // namespace mlir::triton::cfg

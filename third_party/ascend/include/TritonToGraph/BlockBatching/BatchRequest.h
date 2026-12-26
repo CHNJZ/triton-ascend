@@ -27,6 +27,8 @@ struct BatchRequest {
   // An unspecified policy prefers batch MMA for proved full, straight-line
   // tiles. Explicit opt-in also permits the existing rectangular-mask path.
   std::optional<bool> cvBatchMatmul = false;
+  // Nonzero only for an independent source group observed before CombineDotAdd.
+  unsigned cvSourceProducts = 0;
   bool isValid() const { return factor > 0 && axis >= -1 && axis <= 2; }
 };
 

@@ -34,6 +34,18 @@ add_triton_ut(
   LIBS MLIRIR
 )
 
+add_triton_ut(
+  NAME TestAscendCVBatching
+  SRCS BlockBatching/CVBatchingTest.cpp
+  DEFS CV_TEST_IR="${CMAKE_CURRENT_SOURCE_DIR}/Conversion/General/BlockBatching/cv.mlir"
+  LIBS
+    TritonToGraph
+    TritonGPUTransforms
+    TritonNvidiaGPUTransforms
+    BiShengIRAnnotationDialect
+    MLIRParser
+)
+
 # The owned-fact codec and the affine profile acceptance domain are pinned by
 # two regressions that provide their own main() and deliberately link no MLIR,
 # so they cannot go through add_triton_ut (which links GTest's main). They were

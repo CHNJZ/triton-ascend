@@ -56,6 +56,14 @@ public:
     }
     return true;
   }
+  // Save one completed analysis before the next axis resets its scope.
+  llvm::DenseMap<Value, BatchVariation> snapshotVariation() const {
+    llvm::DenseMap<Value, BatchVariation> snapshot;
+    snapshot.reserve(values.size());
+    for (const auto &entry : values)
+      snapshot.try_emplace(entry.first, entry.second.source);
+    return snapshot;
+  }
   void beginVariationScope() {
     for (auto &item : values)
       item.second.source = BatchVariation::Unknown;

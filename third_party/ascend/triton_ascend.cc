@@ -21,6 +21,7 @@
 #include "ascend/include/TritonToAnnotation/Passes.h"
 #include "ascend/include/TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "ascend/include/TritonToGraph/BlockBatching/BatchRequest.h"
+#include "ascend/include/TritonToGraph/BlockBatching/CVLegality.h"
 #include "ascend/include/TritonToGraph/BlockBatching/MemoryModels.h"
 #include "ascend/include/TritonToGraph/BlockBatching/ReductionModels.h"
 #include "ascend/include/TritonToGraph/GraphOptimization.h"
@@ -69,6 +70,21 @@
 
 namespace py = pybind11;
 using namespace mlir;
+
+namespace {
+// Opaque, scoped to a single normalization. Python cannot opt an arbitrary
+// module into the folded-product exception with a Boolean or a count.
+struct CVSourceProducts {
+  ModuleOp owner;
+  unsigned count;
+  unsigned forModule(ModuleOp module) const {
+    if (owner != module)
+      throw py::value_error(
+          "CV product evidence belongs to a different module");
+    return count;
+  }
+};
+} // namespace
 
 void init_triton_ascend_passes_ttir(py::module &&m) {
 #ifdef TRITON_ASCEND_ENABLE_PROTON
@@ -123,11 +139,22 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     });
     return true;
   });
+  py::class_<CVSourceProducts>(m, "_CVSourceProducts");
+  m.def(
+      "capture_cv_products",
+      [](ModuleOp module) -> std::optional<CVSourceProducts> {
+        unsigned count =
+            mlir::triton::cfg::countCVProductsBeforeCombine(module);
+        if (!count)
+          return std::nullopt;
+        return CVSourceProducts{module, count};
+      },
+      py::keep_alive<0, 1>());
   m.def(
       "rewrite_block_batching",
       [](mlir::ModuleOp module, py::object factorObject, py::object axisObject,
-         std::string layoutPolicy, py::object cvObject,
-         py::object batchObject) {
+         std::string layoutPolicy, py::object cvObject, py::object batchObject,
+         const CVSourceProducts *products) {
         if (!PyBool_Check(cvObject.ptr()))
           throw py::value_error("block batching cv must be bool");
         bool cv = cvObject.cast<bool>();
@@ -152,7 +179,8 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
           throw py::value_error("invalid block batching layout policy");
         auto result = mlir::triton::cfg::rewriteBlockBatching(
             module,
-            {factor, axis, layoutPolicy == "semantic_only", cv, cvBatchMatmul});
+            {factor, axis, layoutPolicy == "semantic_only", cv, cvBatchMatmul,
+             products ? products->forModule(module) : 0});
         if (mlir::failed(result))
           throw std::runtime_error(
               "block batching rewrite failed verification");
@@ -182,11 +210,12 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
       },
       py::arg("module"), py::arg("factor"), py::arg("axis"),
       py::arg("layout_policy") = "auto", py::arg("cv") = false,
-      py::arg("cv_batch_matmul") = false);
+      py::arg("cv_batch_matmul") = false, py::kw_only(),
+      py::arg("cv_products") = nullptr);
   m.def(
       "analyze_block_batching",
       [](mlir::ModuleOp module, py::object factor, py::object axis,
-         py::object cv) {
+         py::object cv, const CVSourceProducts *products) {
         if (!PyBool_Check(cv.ptr()))
           throw py::value_error("block batching cv must be bool");
         if (!PyLong_CheckExact(factor.ptr()) || !PyLong_CheckExact(axis.ptr()))
@@ -199,6 +228,8 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
         mlir::triton::cfg::BatchRequest request{factorValue,
                                                 static_cast<int32_t>(axisValue),
                                                 true, cv.cast<bool>()};
+        if (products)
+          request.cvSourceProducts = products->forModule(module);
         auto report = mlir::triton::cfg::analyzeBlockBatching(module, request);
         if (mlir::failed(report))
           throw py::value_error("invalid block batching request");
@@ -221,7 +252,7 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
         return result;
       },
       py::arg("module"), py::arg("factor"), py::arg("axis"),
-      py::arg("cv") = false);
+      py::arg("cv") = false, py::kw_only(), py::arg("cv_products") = nullptr);
   m.def("add_auto_blockify", [](mlir::PassManager &pm, int autoBlockifySize) {
     AutoBlockifyOptions opts;
     opts.autoBlockifySize = autoBlockifySize;

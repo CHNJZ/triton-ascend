@@ -17,6 +17,12 @@ pytestmark = pytest.mark.backend('native')
 worker = importlib.import_module(PACKAGE + '.block_batching_worker')
 
 
+@pytest.mark.parametrize(
+    'reason', ['CV_SPATIAL_DOT_DEPENDENCY', 'CV_SPATIAL_DOT_RECURRENCE_NOT_PROVEN', 'CV_SPATIAL_MULTIDOT_NONZERO_INIT'])
+def test_dependent_cv_products_are_a_source_refusal(reason):
+    assert worker.BatchDecline(reason, 'ttir').reason == reason
+
+
 def test_frozen_worker_source_keeps_function_optional(tmp_path):
     import triton
     from triton.compiler.compiler import ASTSource

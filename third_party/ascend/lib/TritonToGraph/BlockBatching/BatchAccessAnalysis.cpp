@@ -2,9 +2,11 @@
 #include "TritonToGraph/BlockBatching/BatchAnalyzer.h"
 #include "TritonToGraph/BlockBatching/BatchLoopForm.h"
 #include "TritonToGraph/BlockBatching/BatchRequest.h"
+#include "TritonToGraph/BlockBatching/CVMemory.h"
 #include "TritonToGraph/BlockBatching/MemoryModels.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/DataLayout.h"
@@ -283,16 +285,7 @@ BatchAnalyzer::pointerRecurrence(BlockArgument arg) {
   // division / data-dependent recurrence is intentionally not approximated.
   if (!amount || amount.getInt() != 1)
     return std::nullopt;
-  unsigned index = arg.getArgNumber() - 1;
-  Value initial = loop.getInitArgs()[index];
-  Value next = cast<scf::YieldOp>(loop.getBody()->back()).getOperand(index);
-  if (next == arg)
-    return std::make_pair(initial, Value{});
-  auto advance = next.getDefiningOp<triton::AddPtrOp>();
-  if (!advance || advance.getPtr() != arg ||
-      loop->isAncestor(advance.getOffset().getParentBlock()->getParentOp()))
-    return std::nullopt;
-  return std::make_pair(initial, advance.getOffset());
+  return matchCVPointerRecurrence(loop, arg.getArgNumber() - 1);
 }
 
 int BatchAnalyzer::rootOnly(Value value, unsigned &remaining) {
@@ -666,5 +659,75 @@ BatchAnalyzer::collect(bool recurrences, Operation *fallbackLocation) {
   }
   return Result::success(
       std::make_shared<const BatchFacts>(std::move(*frozen)));
+}
+
+// This proof authorizes no reordering or synchronization: the store's value
+// already consumes the read through ordinary SSA dataflow. Do not infer a
+// dependency from source order, a shared root, another load, or a region
+// result.
+static bool hasPureDataDependency(Value value, Value read) {
+  SmallVector<Value> pending{value};
+  llvm::DenseSet<Value> visited;
+  unsigned budget = 8192;
+  while (!pending.empty() && budget--) {
+    Value current = pending.pop_back_val();
+    if (current == read)
+      return true;
+    if (!visited.insert(current).second)
+      continue;
+    Operation *producer = current.getDefiningOp();
+    if (producer && producer->getNumRegions() == 0 &&
+        isMemoryEffectFree(producer))
+      llvm::append_range(pending, producer->getOperands());
+  }
+  return false;
+}
+
+// Shared source analysis, with exactly the existing CV/VV effect rules.
+// The returned obligations own no IR and perform no serialization or rewrite.
+LogicalResult planBatchMemoryEffects(Block &block,
+                                     BatchRewriteWorkspace &access,
+                                     Operation *&diagnosticOp) {
+  for (auto [id, fact] : llvm::enumerate(access.facts->accesses())) {
+    BatchEffectRule rule =
+        fact.deviceAddress ? BatchEffectRule::ReplicateEffect
+        : fact.isVolatile  ? BatchEffectRule::PreserveVolatile
+        : !fact.write &&
+                !access.isVarying(access.sourceAccesses()[id]->getResult(0))
+            ? BatchEffectRule::ShareInvariantLoad
+        : fact.write ? BatchEffectRule::SupportedEffect
+                     : BatchEffectRule::ReplicateEffect;
+    bool byteDomain =
+        fact.write || fact.isVolatile || fact.normalizedPointer ||
+        !access.isVarying(access.sourceAccesses()[id]->getResult(0));
+    access.pendingEffects.push_back(
+        {static_cast<unsigned>(id), rule,
+         byteDomain ? BatchEffectProof::ByteDomain
+                    : BatchEffectProof::LaneCorrespondence});
+  }
+  // Known intervals retain the runtime disjointness proof. An opaque read
+  // needs no host range when its only observable write is a terminal store
+  // whose value consumes that read. Independent outputs, volatile effects,
+  // region-local reads and writes preceding a read require a stronger proof.
+  SmallVector<triton::StoreOp> writes;
+  bool hasVolatile = false;
+  for (auto [id, fact] : llvm::enumerate(access.facts->accesses())) {
+    if (fact.write)
+      writes.push_back(cast<triton::StoreOp>(access.sourceAccesses()[id]));
+    hasVolatile |= fact.isVolatile;
+  }
+  if (!writes.empty())
+    for (auto [id, fact] : llvm::enumerate(access.facts->accesses()))
+      if (fact.deviceAddress) {
+        diagnosticOp = access.sourceAccesses()[id];
+        auto read = cast<triton::LoadOp>(access.sourceAccesses()[id]);
+        if (writes.size() != 1 || hasVolatile || read->getBlock() != &block ||
+            writes.front()->getBlock() != &block ||
+            !read->isBeforeInBlock(writes.front().getOperation()) ||
+            !hasPureDataDependency(writes.front().getValue(), read.getResult()))
+          return failure();
+        access.pendingTerminalReads.push_back(id);
+      }
+  return success();
 }
 } // namespace mlir::triton::cfg
